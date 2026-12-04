@@ -1,5 +1,5 @@
-//! Data Analyzer: a native viewer for CSV, TSV, Excel, Parquet and JSON, for
-//! macOS and Linux.
+//! Data Analyzer: a native viewer for CSV, TSV, Excel, Parquet, JSON and DuckDB,
+//! for macOS and Linux.
 //!
 //! This file wires the app together: actions and shortcuts, the menus (the
 //! system menu bar on macOS, one in each window's title bar on Linux),
@@ -174,7 +174,7 @@ fn main() {
                     window.push_notification(
                         gpui_kit::component::notification::Notification::info(
                             format!(
-                                "Data Analyzer {} · a fast viewer for CSV, Excel, Parquet and JSON files.",
+                                "Data Analyzer {} · a fast viewer for CSV, Excel, Parquet, JSON and DuckDB files.",
                                 update::VERSION
                             ),
                         ),

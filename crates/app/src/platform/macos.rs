@@ -26,6 +26,7 @@ pub const DATA_FILE_TYPES: &[&str] = &[
     "public.json",
     "public.ndjson",
     "org.jsonlines.jsonl",
+    "org.duckdb.database",
 ];
 
 /// Asks macOS to make this app the default for every type in [`DATA_FILE_TYPES`].

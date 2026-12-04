@@ -4,11 +4,11 @@
 Type=Application
 Name=Data Analyzer
 GenericName=Data Viewer
-Comment=Open and explore CSV, Excel, Parquet and JSON files
+Comment=Open and explore CSV, Excel, Parquet, JSON and DuckDB files
 Exec=data-analyzer %F
 Icon=dev.ari3.DataAnalyzer
 Terminal=false
 Categories=Office;Viewer;
-Keywords=csv;tsv;excel;xlsx;parquet;json;sql;table;
-MimeType=text/csv;text/tab-separated-values;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel;application/vnd.apache.parquet;application/json;application/x-ndjson;application/jsonl;
+Keywords=csv;tsv;excel;xlsx;parquet;json;duckdb;sql;table;
+MimeType=text/csv;text/tab-separated-values;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel;application/vnd.apache.parquet;application/json;application/x-ndjson;application/jsonl;application/x-duckdb;
 StartupWMClass=dev.ari3.DataAnalyzer

@@ -36,6 +36,7 @@
         <string>public.json</string>
         <string>public.ndjson</string>
         <string>org.jsonlines.jsonl</string>
+        <string>org.duckdb.database</string>
       </array>
     </dict>
   </array>
@@ -59,6 +60,15 @@
       <key>UTTypeTagSpecification</key>
       <dict>
         <key>public.filename-extension</key><array><string>jsonl</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.duckdb.database</string>
+      <key>UTTypeDescription</key><string>DuckDB Database</string>
+      <key>UTTypeConformsTo</key><array><string>public.database</string><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>duckdb</string><string>ddb</string></array>
       </dict>
     </dict>
   </array>

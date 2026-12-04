@@ -10,7 +10,8 @@ use std::time::Duration;
 use da_core::{
     Cancelled, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter, Distribution,
     Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed, ImportPlan, NumberFormat,
-    OpenOptions, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions, ViewSpec, tidy_number,
+    OpenOptions, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions, ViewSpec, Workbook,
+    tidy_number,
 };
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -230,6 +231,10 @@ pub struct Document {
     /// The open part, or `None` until the first open picks one.
     part: Option<usize>,
     choices: Choices,
+    /// An Excel file's parsed sheets, passed to every reopen (another sheet,
+    /// a new plan, a reset) so it isn't read again. Set it to `None` before
+    /// [`Document::open_part`] to read the file afresh.
+    workbook: Option<Arc<Workbook>>,
     /// Whether the Adjust import panel has taken over the grid's place.
     adjusting: bool,
     /// Where the open File notes popover is anchored, if it is open.
@@ -348,6 +353,7 @@ impl Document {
             parts: Vec::new(),
             part: None,
             choices: Choices::default(),
+            workbook: None,
             adjusting: false,
             notes_at: None,
             details_at: None,
@@ -425,7 +431,10 @@ impl Document {
         self.import.update(cx, |panel, cx| panel.clear(cx));
 
         let path = self.path.clone();
-        let options = self.choices.options(part);
+        let options = OpenOptions {
+            workbook: self.workbook.clone(),
+            ..self.choices.options(part)
+        };
         cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_spawn(async move {
@@ -446,6 +455,7 @@ impl Document {
                     Ok((dataset, frame)) => {
                         this.parts = dataset.parts().to_vec();
                         this.part = Some(dataset.part());
+                        this.workbook = dataset.workbook();
                         // File > Adjust Import… follows whether there is a plan.
                         crate::refresh_menus(cx);
                         this.notice = dataset.notice();
@@ -1024,12 +1034,12 @@ impl Document {
             .find(|f| f.column == column.name)
             .cloned();
         let sketch = self.sketch_for(col);
-        // Columns of the file itself can be read another way; Parquet
-        // columns are typed already.
+        // Columns of the file itself can be read another way; Parquet and
+        // DuckDB columns are typed already.
         let read_as = self
             .dataset
             .clone()
-            .filter(|d| self.source == Source::File && d.kind() != FileKind::Parquet)
+            .filter(|d| self.source == Source::File && !d.kind().is_typed())
             .map(|d| {
                 let current = self.choices.types.get(&column.name).copied();
                 (d, current.unwrap_or_default())
@@ -1663,10 +1673,13 @@ impl Document {
         )
     }
 
-    /// Tabs for the file's parts, when it has more than one: each label with
-    /// its row count, scrolling sideways when they don't fit.
+    /// Tabs for the file's parts, when it has more than one or is a DuckDB
+    /// file (whose one tab names its table): each label with its row count,
+    /// scrolling sideways when they don't fit. DuckDB's estimates show as
+    /// `≈`, except on the open tab once its rows are counted.
     fn render_parts(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if self.parts.len() < 2 {
+        let database = FileKind::detect(&self.path) == Some(FileKind::Database);
+        if self.parts.is_empty() || (self.parts.len() < 2 && !database) {
             return None;
         }
         let palette = theme::palette(cx);
@@ -1684,6 +1697,18 @@ impl Document {
                 .border_color(cx.theme().border)
                 .children(self.parts.iter().enumerate().map(|(ix, part)| {
                     let selected = self.part == Some(ix);
+                    let counted = self
+                        .base
+                        .as_ref()
+                        .and_then(|f| f.rows)
+                        .filter(|_| selected && (part.estimated || part.rows.is_none()));
+                    let rows = match (counted, part.rows) {
+                        (Some(rows), _) => Some(group_digits(rows)),
+                        (None, Some(rows)) if part.estimated => {
+                            Some(format!("≈{}", group_digits(rows)))
+                        }
+                        (None, rows) => rows.map(group_digits),
+                    };
                     h_flex()
                         .id(("part", ix))
                         .flex_shrink_0()
@@ -1708,13 +1733,13 @@ impl Document {
                         .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
                         .hover(|s| s.text_color(cx.theme().foreground))
                         .child(SharedString::from(part.label.clone()))
-                        .when_some(part.rows, |this, rows| {
+                        .when_some(rows, |this, rows| {
                             this.child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
                                     .font_features(tabular())
                                     .text_color(muted.opacity(0.8))
-                                    .child(SharedString::from(group_digits(rows))),
+                                    .child(SharedString::from(rows)),
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {

@@ -9,29 +9,32 @@ pub enum FileKind {
     Json,
     NdJson,
     Excel,
+    /// A DuckDB database file. Its tables and views are its parts.
+    Database,
 }
 
 impl FileKind {
     /// Every extension we accept, for open dialogs and drag-and-drop filters.
     pub const EXTENSIONS: &[&str] = &[
         "csv", "tsv", "tab", "txt", "psv", "parquet", "pq", "json", "ndjson", "jsonl", "xlsx",
-        "xlsm", "xlsb", "xls", "ods", "gz", "zst",
+        "xlsm", "xlsb", "xls", "ods", "duckdb", "ddb", "gz", "zst",
     ];
 
-    /// Detects the kind from the extension, looking through `.gz`/`.zst`.
+    /// Detects the kind from the extension, looking through `.gz`/`.zst`
+    /// except for DuckDB files, which can't be read compressed.
     pub fn detect(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-        let name = name
+        let inner = name
             .strip_suffix(".gz")
-            .or_else(|| name.strip_suffix(".zst"))
-            .unwrap_or(&name);
-        Some(match name.rsplit_once('.')?.1 {
+            .or_else(|| name.strip_suffix(".zst"));
+        Some(match inner.unwrap_or(&name).rsplit_once('.')?.1 {
             "csv" | "txt" | "psv" | "dat" => Self::Csv,
             "tsv" | "tab" => Self::Tsv,
             "parquet" | "pq" => Self::Parquet,
             "json" => Self::Json,
             "ndjson" | "jsonl" => Self::NdJson,
             "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => Self::Excel,
+            "duckdb" | "ddb" if inner.is_none() => Self::Database,
             _ => return None,
         })
     }
@@ -44,14 +47,21 @@ impl FileKind {
             Self::Json => "JSON",
             Self::NdJson => "NDJSON",
             Self::Excel => "Excel",
+            Self::Database => "DuckDB",
         }
     }
 
     /// Whether opening shows a streamed preview first and loads the full file in
-    /// the background. Parquet is fast to query in place, and Excel is read
-    /// whole by calamine, so neither needs it.
+    /// the background. Parquet and DuckDB files are fast to query in place,
+    /// and Excel is read whole by calamine, so none of them needs it.
     pub fn needs_materialize(self) -> bool {
         matches!(self, Self::Csv | Self::Tsv | Self::Json | Self::NdJson)
+    }
+
+    /// Whether the file stores its column types, so text columns are left as
+    /// they are rather than read as numbers or dates.
+    pub fn is_typed(self) -> bool {
+        matches!(self, Self::Parquet | Self::Database)
     }
 }
 
@@ -71,6 +81,9 @@ mod tests {
             ("a.json", Some(FileKind::Json)),
             ("a.xls", Some(FileKind::Excel)),
             ("a.xlsx", Some(FileKind::Excel)),
+            ("a.duckdb", Some(FileKind::Database)),
+            ("a.DDB", Some(FileKind::Database)),
+            ("a.ddb.gz", None),
             ("a.png", None),
             ("noext", None),
         ];

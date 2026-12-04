@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use da_core::*;
@@ -638,4 +639,215 @@ fn rejects_unknown_files() {
         },
     );
     assert!(err.is_err());
+}
+
+/// Reopening another sheet with the workbook the first open kept reads
+/// nothing from the file: it matches a cold open even once the file is
+/// deleted, while an open without it fails.
+#[test]
+fn reopens_a_workbook_without_reading_it_again() {
+    let s = Scratch::new();
+    let copy = s.0.join("monthly.xlsx");
+    std::fs::copy(fixture("messy/27_monthly_sheets.xlsx"), &copy).unwrap();
+    let options = |workbook| OpenOptions {
+        cache_dir: s.0.join("cache"),
+        part: Some(1),
+        workbook,
+        ..Default::default()
+    };
+    let first = Dataset::open(
+        &copy,
+        &OpenOptions {
+            part: Some(0),
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let workbook = first.workbook().expect("a small workbook is kept");
+    let cold = Dataset::open(&copy, &options(None)).unwrap();
+
+    std::fs::remove_file(&copy).unwrap();
+    assert!(Dataset::open(&copy, &options(None)).is_err());
+    let warm = Dataset::open(&copy, &options(Some(workbook.clone()))).unwrap();
+    assert!(warm.workbook().is_some_and(|w| Arc::ptr_eq(&w, &workbook)));
+
+    assert_eq!(warm.parts(), cold.parts());
+    assert_eq!(warm.part(), 1);
+    assert_eq!(warm.summary(), cold.summary());
+    let (warm_frame, cold_frame) = (warm.frame().unwrap(), cold.frame().unwrap());
+    assert_eq!(warm_frame.columns, cold_frame.columns);
+    assert_eq!(warm_frame.rows, cold_frame.rows);
+    assert_eq!(
+        cells(&warm.fetch(&warm_frame, 0, 100).unwrap()),
+        cells(&cold.fetch(&cold_frame, 0, 100).unwrap())
+    );
+    let plan = cold.plan().unwrap();
+    assert_eq!(warm.preview(plan), cold.preview(plan));
+}
+
+/// A DuckDB file opens read-only with one part per table and view, the
+/// largest table first on screen, and stays byte for byte as it was.
+#[test]
+fn opens_each_table_and_view_of_a_duckdb_file() {
+    let s = Scratch::new();
+    let path = s.0.join("shop.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE sales AS SELECT range AS id, range * 2 AS amount FROM range(5);
+             CREATE VIEW big_sales AS SELECT * FROM sales WHERE amount > 4;
+             CREATE SCHEMA crm;
+             CREATE TABLE crm.customers AS
+                 SELECT * FROM (VALUES ('Ann', '2025-01-02'), ('Bo', '2025-02-03')) t(name, since);
+             ALTER TABLE crm.customers ADD COLUMN seen TIMESTAMPTZ;
+             UPDATE crm.customers SET seen = to_timestamp(1700000000);",
+        )
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let open = |part| {
+        Dataset::open(
+            &path,
+            &OpenOptions {
+                cache_dir: s.0.join("cache"),
+                part,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let dataset = open(None);
+    assert_eq!(dataset.kind(), FileKind::Database);
+    let parts: Vec<(&str, Option<u64>, bool)> = dataset
+        .parts()
+        .iter()
+        .map(|p| (p.label.as_str(), p.rows, p.estimated))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("crm.customers", Some(2), true),
+            ("big_sales", None, false),
+            ("sales", Some(5), true)
+        ]
+    );
+    assert_eq!(dataset.part(), 2);
+    assert!(dataset.is_loaded());
+    assert_eq!(dataset.plan(), None);
+
+    for (part, rows) in [(0, 2), (1, 2), (2, 5)] {
+        let dataset = open(Some(part));
+        assert_eq!(dataset.frame().unwrap().rows, Some(rows), "part {part}");
+    }
+    // Text that reads as dates stays text, as stored; zoned times show in UTC.
+    let customers = open(Some(0));
+    let frame = customers.frame().unwrap();
+    assert_eq!(frame.columns[1].sql_type, "VARCHAR");
+    assert_eq!(frame.columns[2].sql_type, "TIMESTAMP");
+    let page = customers.fetch(&frame, 0, 1).unwrap();
+    assert_eq!(cells(&page)[0][2], "2023-11-14 22:13:20");
+
+    // The file can't be changed, but its other tables can be queried.
+    assert!(
+        dataset
+            .query("INSERT INTO src.sales VALUES (9, 18)")
+            .is_err()
+    );
+    match dataset.query("SELECT * FROM src.crm.customers").unwrap() {
+        SqlOutcome::Rows(frame) => assert_eq!(frame.rows, Some(2)),
+        SqlOutcome::Done => panic!("expected rows"),
+    }
+    drop(dataset);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_duckdb_file_with_no_tables_says_so() {
+    let s = Scratch::new();
+    let path = s.0.join("empty.duckdb");
+    drop(duckdb::Connection::open(&path).unwrap());
+    let err = Dataset::open(
+        &path,
+        &OpenOptions {
+            cache_dir: s.0.join("cache"),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.to_string(), "the database has no tables");
+}
+
+/// A view whose table is gone doesn't stop the file opening: by default a
+/// sibling that reads opens instead, and choosing the view says why it fails.
+#[test]
+fn a_broken_duckdb_view_falls_back_or_says_why() {
+    let s = Scratch::new();
+    let path = s.0.join("views.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE gone AS SELECT 1 AS id;
+             CREATE VIEW a_broken AS SELECT * FROM gone;
+             CREATE VIEW b_valid AS SELECT 2 AS id;
+             DROP TABLE gone;",
+        )
+        .unwrap();
+    let open = |part| {
+        Dataset::open(
+            &path,
+            &OpenOptions {
+                cache_dir: s.0.join("cache"),
+                part,
+                ..Default::default()
+            },
+        )
+    };
+
+    let dataset = open(None).unwrap();
+    assert_eq!(dataset.parts().len(), 2);
+    assert_eq!(dataset.part(), 1);
+    assert_eq!(dataset.frame().unwrap().rows, Some(1));
+
+    let err = format!("{:#}", open(Some(0)).err().unwrap());
+    assert!(err.starts_with("couldn't read a_broken: "), "{err}");
+    assert!(err.contains("gone"), "{err}");
+}
+
+/// Names with dots or quotes in them are quoted in tab labels, so a table
+/// called `sales.q1`, table `q1` in schema `sales` and table `q1"` in schema
+/// `"sales` all read differently.
+#[test]
+fn dotted_duckdb_names_are_quoted_in_labels() {
+    let s = Scratch::new();
+    let path = s.0.join("dots.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE "sales.q1" AS SELECT 1 AS id;
+               CREATE SCHEMA sales;
+               CREATE TABLE sales.q1 AS SELECT 1 AS id;
+               CREATE TABLE sales."q1.eu" AS SELECT 1 AS id;
+               CREATE SCHEMA """sales";
+               CREATE TABLE """sales"."q1""" AS SELECT 1 AS id;"#,
+        )
+        .unwrap();
+    let dataset = Dataset::open(
+        &path,
+        &OpenOptions {
+            cache_dir: s.0.join("cache"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let labels: Vec<&str> = dataset.parts().iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            r#""""sales"."q1""""#,
+            r#""sales.q1""#,
+            "sales.q1",
+            r#"sales."q1.eu""#
+        ]
+    );
 }

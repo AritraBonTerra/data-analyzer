@@ -141,6 +141,7 @@ pub fn file_icon(path: &std::path::Path) -> &'static str {
         Some(FileKind::Excel) => "icons/file-spreadsheet.svg",
         Some(FileKind::Json | FileKind::NdJson) => "icons/file-braces.svg",
         Some(FileKind::Parquet) => "icons/file-box.svg",
+        Some(FileKind::Database) => "icons/database.svg",
         _ => "icons/file-text.svg",
     }
 }
@@ -151,7 +152,7 @@ impl Render for Welcome {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let recent = self.render_recent(cx);
-        let formats = ["CSV", "TSV", "Excel", "Parquet", "JSON", "NDJSON"];
+        let formats = ["CSV", "TSV", "Excel", "Parquet", "JSON", "NDJSON", "DuckDB"];
 
         v_flex()
             .size_full()
