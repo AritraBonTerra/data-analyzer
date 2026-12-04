@@ -8,7 +8,8 @@
 //! Then, for JSON and Parquet alike, struct columns open into one column per
 //! field, named with dots (`customer.address.city`), through one projection
 //! decided from the column types alone ([`Opened`]). Lists stay in one cell;
-//! [`crate::Dataset::fetch`] shows how many items each holds.
+//! [`crate::Dataset::fetch`] shows how many items each holds. The same
+//! projection shows times with a zone as UTC times (see [`Opened`]).
 
 use std::io::Read;
 use std::path::Path;
@@ -99,11 +100,22 @@ fn field(text: &str) -> (String, Type) {
     (name.to_string(), Type::parse(ty))
 }
 
-/// The projection that opens struct columns into dotted columns. Empty when
-/// there is no struct to open, and then the relation is used as it is.
+/// The projection that opens struct columns into dotted columns and shows
+/// times with a zone (`TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, of any file kind)
+/// as UTC times; a list of them stays as it is. Empty when there is neither,
+/// and then the relation is used as it is.
+///
+/// Without the ICU extension, which the app doesn't ship, DuckDB can't run
+/// `epoch` or `date_trunc` on a time with a zone, and it loads ICU for them
+/// whenever some other DuckDB has installed it, after which the same values
+/// print in the computer's zone. A plain UTC time avoids both.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Opened {
     select: Option<String>,
+    /// Whether any struct was opened.
+    opened: bool,
+    /// Whether any time with a zone is shown in UTC.
+    utc: bool,
 }
 
 impl Opened {
@@ -111,6 +123,7 @@ impl Opened {
     /// taken, by a column or an earlier field, gets `_2`, `_3`.
     pub(crate) fn new(columns: &[Column]) -> Self {
         let mut flat: Vec<(String, String, bool)> = Vec::new();
+        let mut utc = false;
         for column in columns {
             open(
                 quote_ident(&column.name),
@@ -118,9 +131,11 @@ impl Opened {
                 &Type::parse(&column.sql_type),
                 0,
                 &mut flat,
+                &mut utc,
             );
         }
-        if flat.iter().all(|(_, _, opened)| !opened) {
+        let opened = flat.iter().any(|(_, _, opened)| *opened);
+        if !opened && !utc {
             return Self::default();
         }
         // Names of the columns as they are come first, so a field gives way to them.
@@ -147,15 +162,12 @@ impl Opened {
             .join(", ");
         Self {
             select: Some(select),
+            opened,
+            utc,
         }
     }
 
-    /// Whether any struct was opened.
-    pub(crate) fn is_open(&self) -> bool {
-        self.select.is_some()
-    }
-
-    /// `from` with the structs opened, as a relation for `FROM`.
+    /// `from` with the structs opened and zoned times in UTC, as a relation for `FROM`.
     pub(crate) fn wrap(&self, from: &str) -> String {
         match &self.select {
             Some(select) => format!("(SELECT {select} FROM {from})"),
@@ -163,22 +175,30 @@ impl Opened {
         }
     }
 
-    /// One line for the summary, when something was opened.
+    /// The summary's sentences on what was opened or shown in UTC, if anything.
     pub(crate) fn summary(&self) -> Option<String> {
-        self.is_open()
-            .then(|| "Nested fields opened into columns.".into())
+        let sentences: Vec<&str> = [
+            self.opened.then_some("Nested fields opened into columns."),
+            self.utc.then_some("Times with a zone are shown in UTC."),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!sentences.is_empty()).then(|| sentences.join(" "))
     }
 }
 
 /// Adds `expr` to `flat` as the column `name`, or, for a struct not yet
-/// `MAX_DEPTH` deep, each of its fields under `name.field`. The flag says
-/// whether the column came from opening a struct.
+/// `MAX_DEPTH` deep, each of its fields under `name.field`. A time with a
+/// zone is added as its UTC time, and sets `utc`. The flag says whether the
+/// column came from opening a struct.
 fn open(
     expr: String,
     name: String,
     ty: &Type,
     depth: usize,
     flat: &mut Vec<(String, String, bool)>,
+    utc: &mut bool,
 ) {
     match ty {
         Type::Struct(fields) if depth < MAX_DEPTH && !fields.is_empty() => {
@@ -189,11 +209,38 @@ fn open(
                     ty,
                     depth + 1,
                     flat,
+                    utc,
                 );
             }
         }
+        Type::Other(ty) => {
+            let expr = match in_utc(&expr, ty) {
+                Some(converted) => {
+                    *utc = true;
+                    converted
+                }
+                None => expr,
+            };
+            flat.push((expr, name, depth > 0))
+        }
         _ => flat.push((expr, name, depth > 0)),
     }
+}
+
+/// `expr` as a plain UTC time when `ty` is a time with a zone, in micro- or
+/// nanoseconds; `None` for any other type. The time is rebuilt from its
+/// count since 1970, which needs no ICU. The infinities have no count, so
+/// they are kept by name.
+fn in_utc(expr: &str, ty: &str) -> Option<String> {
+    let (plain, make, epoch) = match ty.to_ascii_uppercase().as_str() {
+        "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ" => ("TIMESTAMP", "make_timestamp", "epoch_us"),
+        "TIMESTAMPTZ_NS" => ("TIMESTAMP_NS", "make_timestamp_ns", "epoch_ns"),
+        _ => return None,
+    };
+    Some(format!(
+        "CASE {expr} WHEN 'infinity' THEN 'infinity'::{plain} \
+         WHEN '-infinity' THEN '-infinity'::{plain} ELSE {make}({epoch}({expr})) END"
+    ))
 }
 
 /// Keys that name a table's columns, and keys that hold its rows. A pair
@@ -633,7 +680,7 @@ mod tests {
             ("tags", "VARCHAR[]"),
             ("attrs", "MAP(VARCHAR, BIGINT)"),
         ]));
-        assert!(!opened.is_open());
+        assert_eq!(opened, Opened::default());
         assert_eq!(opened.wrap("t"), "t");
         assert_eq!(opened.summary(), None);
     }
@@ -649,7 +696,7 @@ mod tests {
         )
         .unwrap();
         let opened = Opened::new(&describe(&conn, "t").unwrap());
-        assert!(opened.is_open());
+        assert!(opened.opened);
         assert_eq!(
             names(&conn, &opened, "t"),
             [

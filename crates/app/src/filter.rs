@@ -753,9 +753,25 @@ impl Render for FilterEditor {
 
 #[cfg(test)]
 mod tests {
-    use da_core::Fit;
+    use da_core::{Column, Fit};
 
-    use super::fit_line;
+    use super::{Op, fit_line};
+
+    /// Lists of numbers and times keep the range filters, which DuckDB
+    /// applies to them element by element (`> [1.00]`).
+    #[test]
+    fn lists_offer_range_filters() {
+        for ty in [
+            "DECIMAL(6,2)[]",
+            "TIMESTAMP[]",
+            "TIMESTAMP WITH TIME ZONE[]",
+        ] {
+            let ops = Op::for_kind(Column::new("v", ty).kind);
+            for op in [Op::GreaterThan, Op::LessThan, Op::Between] {
+                assert!(ops.contains(&op), "{ty} offers {op:?}");
+            }
+        }
+    }
 
     #[test]
     fn says_how_many_values_fit() {

@@ -118,12 +118,22 @@ impl ViewSpec {
 }
 
 fn condition(column: &Column, op: &FilterOp) -> String {
-    let col = quote_ident(&column.name);
+    // A VARIANT compares by its text, as the grid shows it: a typed-in value
+    // cast to VARIANT holds text, so it would never equal a number held in one.
+    let variant = column.sql_type == "VARIANT";
+    let col = if variant {
+        format!("CAST({} AS VARCHAR)", quote_ident(&column.name))
+    } else {
+        quote_ident(&column.name)
+    };
     let text = format!("lower(CAST({col} AS VARCHAR))");
     // Text columns compare as text; others cast the typed-in value to the column type.
-    let typed = |v: &str| match column.kind {
-        ColumnKind::Text => quote_str(v),
-        _ => format!("TRY_CAST({} AS {})", quote_str(v.trim()), column.sql_type),
+    let typed = |v: &str| {
+        if variant || column.kind == ColumnKind::Text {
+            quote_str(v)
+        } else {
+            format!("TRY_CAST({} AS {})", quote_str(v.trim()), column.sql_type)
+        }
     };
     match op {
         FilterOp::Contains(v) => format!("contains({text}, lower({}))", quote_str(v)),

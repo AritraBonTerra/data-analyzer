@@ -70,8 +70,8 @@ impl Column {
 
 /// A queryable set of rows: the file itself, a sorted/filtered copy of it, or a
 /// SQL result. Cheap to clone; the UI keeps one per grid and pages through it.
-/// Sorted, filtered and SQL frames own a scratch table that is dropped when the
-/// last clone goes away, so a frame stays readable for as long as you hold it.
+/// Sorted, filtered and SQL frames own a scratch table that the dataset drops
+/// once the last clone is gone, so a frame stays readable for as long as you hold it.
 #[derive(Clone, Debug)]
 pub struct Frame {
     /// Unique within the process, so the UI can drop results for an old frame.
@@ -83,23 +83,27 @@ pub struct Frame {
     _table: Option<Arc<ScratchTable>>,
 }
 
-/// Drops its table when the last [`Frame`] using it is dropped.
+/// Hands its table to [`Dataset::connection`] to drop when the last
+/// [`Frame`] using it is dropped.
 struct ScratchTable {
     name: String,
-    conn: Mutex<Connection>,
+    unused: Unused,
 }
 
+/// Scratch tables no frame uses any more, dropped by the next
+/// [`Dataset::connection`]; those left when the dataset closes go with its
+/// session database. Dropping them there, not where the last frame went
+/// (often the UI thread), keeps DuckDB work off the UI thread without a
+/// thread of its own, which could still be running when the process exits
+/// and crash DuckDB as it shuts down.
+type Unused = Arc<Mutex<Vec<String>>>;
+
 impl Drop for ScratchTable {
-    /// Runs on a short-lived thread: the last frame is often dropped on the UI thread.
     fn drop(&mut self) {
-        let sql = format!("DROP TABLE IF EXISTS {}", self.name);
-        if let Ok(conn) = self.conn.get_mut().map(|conn| conn.try_clone()) {
-            std::thread::spawn(move || {
-                if let Ok(conn) = conn {
-                    let _ = conn.execute_batch(&sql);
-                }
-            });
-        }
+        self.unused
+            .lock()
+            .unwrap()
+            .push(std::mem::take(&mut self.name));
     }
 }
 
@@ -239,6 +243,7 @@ pub struct Dataset {
     /// The most recently issued [`QueryTicket`]; older tickets are stale.
     latest_query: AtomicU64,
     notice: Mutex<Option<String>>,
+    unused: Unused,
 }
 
 impl Dataset {
@@ -261,10 +266,11 @@ impl Dataset {
         let conn = Connection::open(session_dir.join("data.duckdb"))?;
         conn.execute_batch(&format!(
             "SET temp_directory = {};
+             SET memory_limit = '{MEMORY_LIMIT}';
              SET preserve_insertion_order = true;
              SET autoinstall_known_extensions = false;
              SET autoload_known_extensions = false;",
-            quote_str(&session_dir.join("spill").to_string_lossy())
+            quote_str(&session_dir.join("spill").to_string_lossy()),
         ))?;
 
         // Text in another encoding, or mended, is read from a UTF-8 copy.
@@ -310,6 +316,7 @@ impl Dataset {
             chart_interrupt: Mutex::new(None),
             latest_query: AtomicU64::new(0),
             notice: Mutex::new(None),
+            unused: Unused::default(),
         };
         dataset.attach(options)?;
         Ok(dataset)
@@ -728,12 +735,29 @@ impl Dataset {
         *self.notice.lock().unwrap() = notice.map(String::from);
     }
 
+    /// A connection of its own for one call, after dropping the scratch
+    /// tables frames no longer use.
     pub(crate) fn connection(&self) -> Result<Connection> {
-        let root = self.root.lock().unwrap();
-        let root = root
-            .as_ref()
-            .ok_or_else(|| anyhow!("the dataset is closed"))?;
-        Ok(root.try_clone()?)
+        let conn = {
+            let root = self.root.lock().unwrap();
+            let root = root
+                .as_ref()
+                .ok_or_else(|| anyhow!("the dataset is closed"))?;
+            root.try_clone()?
+        };
+        let unused = std::mem::take(&mut *self.unused.lock().unwrap());
+        for table in unused {
+            let _ = conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"));
+        }
+        Ok(conn)
+    }
+
+    /// The owner a frame holds for `table`, which this dataset made for it.
+    fn scratch_table(&self, table: &str) -> Arc<ScratchTable> {
+        Arc::new(ScratchTable {
+            name: table.to_string(),
+            unused: self.unused.clone(),
+        })
     }
 
     /// Ids are unique across all datasets in the process, so a frame from a
@@ -1049,7 +1073,7 @@ impl Dataset {
                 Cancelled.into()
             });
         }
-        let owner = scratch_table(&conn, &table)?;
+        let owner = self.scratch_table(&table);
         let rows = count(&conn, &table)?;
         Ok(Frame {
             id,
@@ -1099,7 +1123,7 @@ impl Dataset {
         let cancelled = || !is_current(&self.query_interrupt, &handle);
         match as_table {
             Ok(()) => {
-                let owner = scratch_table(&conn, &table)?;
+                let owner = self.scratch_table(&table);
                 Ok(SqlOutcome::Rows(Frame {
                     id: self.next_id(),
                     columns: describe(&conn, &table)?.into(),
@@ -1161,6 +1185,15 @@ impl Drop for Dataset {
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The memory limit each [`Dataset`] gives DuckDB. Each open window is its
+/// own DuckDB instance, so two busy windows claim 120% of memory rather than
+/// the 160% of DuckDB's 80% default, and spill to disk past their share.
+/// A percentage has the same base as that default, the memory DuckDB finds
+/// available (within a cgroup or SLURM limit on Linux), so this only ever
+/// lowers it. Half would be safer still, but on a 16 GB Mac it slowed sorting
+/// 30M rows by about a third.
+const MEMORY_LIMIT: &str = "60%";
+
 /// Deletes scratch databases left by earlier runs that exited without cleaning
 /// up. Only removes `session-<pid>-*` folders whose process is gone.
 pub fn clean_cache(cache_dir: &Path) {
@@ -1214,13 +1247,6 @@ pub(crate) fn is_current(
         .is_some_and(|current| Arc::ptr_eq(current, handle))
 }
 
-fn scratch_table(conn: &Connection, name: &str) -> Result<Arc<ScratchTable>> {
-    Ok(Arc::new(ScratchTable {
-        name: name.to_string(),
-        conn: Mutex::new(conn.try_clone()?),
-    }))
-}
-
 fn count(conn: &Connection, relation: &str) -> Result<u64> {
     let n: i64 = conn.query_row(&format!("SELECT count(*) FROM {relation}"), [], |r| {
         r.get(0)
@@ -1239,7 +1265,7 @@ fn is_float(sql_type: &str) -> bool {
 }
 
 /// Whether a DuckDB type is a list or an array, like `BIGINT[]`.
-fn is_list(sql_type: &str) -> bool {
+pub(crate) fn is_list(sql_type: &str) -> bool {
     sql_type.ends_with(']')
 }
 

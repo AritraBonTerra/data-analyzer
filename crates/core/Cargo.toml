@@ -4,7 +4,7 @@ version = "0.2.2"
 edition = "2024"
 
 [dependencies]
-duckdb = { version = "~1.20000", features = ["bundled", "parquet", "json"] }
+duckdb = { version = "~1.20001", features = ["bundled", "parquet", "json"] }
 calamine = "0.37"
 anyhow = "1"
 libc = "0.2"

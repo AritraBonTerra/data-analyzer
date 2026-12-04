@@ -3,7 +3,7 @@
 use anyhow::Result;
 use duckdb::Connection;
 
-use crate::dataset::{Column, ColumnKind, Dataset, Frame};
+use crate::dataset::{Column, ColumnKind, Dataset, Frame, is_list};
 use crate::sql::quote_ident;
 
 /// One row of DuckDB's `SUMMARIZE`. Values are text so dates and numbers share a shape.
@@ -170,8 +170,13 @@ fn distribution(
 }
 
 /// The SQL that histograms bin for `column`: the value itself as a double,
-/// or epoch seconds for dates. `None` for columns that can't be binned.
+/// or epoch seconds for dates. `None` for columns that can't be binned,
+/// lists among them: a `DECIMAL[]` or `TIMESTAMP[]` keeps its element's kind
+/// (for filters and bar charts) but is profiled as categories.
 pub(crate) fn numeric(column: &Column) -> Option<String> {
+    if is_list(&column.sql_type) {
+        return None;
+    }
     let col = quote_ident(&column.name);
     match column.kind {
         ColumnKind::Number => Some(format!("CAST({col} AS DOUBLE)")),

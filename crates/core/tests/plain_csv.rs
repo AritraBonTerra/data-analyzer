@@ -173,7 +173,8 @@ const SHAPES: &[(&str, &str)] = &[
         "day_first_dates.csv",
         "date,value\n24/03/2025,5\n05/06/2025,6\n",
     ),
-    // Dates and times with the year first: DuckDB's, exactly as before.
+    // Dates and times with the year first: DuckDB's, exactly as before,
+    // except that times with a zone show in UTC (see DIFFERS).
     (
         "year_first_slash.csv",
         "date,value\n2025/01/02,5\n2025/03/24,6\n",
@@ -309,6 +310,14 @@ const DIFFERS: &[(&str, &str)] = &[
     (
         "sparse_and_blank.csv",
         "a one-cell line after a blank line is a note, not a row",
+    ),
+    (
+        "iso_t_z.csv",
+        "times with a zone show as plain UTC times, which need no ICU",
+    ),
+    (
+        "iso_offset.csv",
+        "times with a zone show as plain UTC times, which need no ICU",
     ),
 ];
 
