@@ -5,12 +5,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use da_core::{
-    Cancelled, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter, Distribution,
-    Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed, ImportPlan, NumberFormat,
-    OpenOptions, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions, ViewSpec, tidy_number,
+    Cancelled, CellValue, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter,
+    Distribution, Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed, ImportPlan,
+    NumberFormat, OpenOptions, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions, ViewSpec,
+    tidy_number,
 };
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -29,7 +31,7 @@ use serde::Deserialize;
 
 use crate::chart::{self, ChartEvent, ChartPanel};
 use crate::filter::{FilterEditor, FilterEvent, MenuFor};
-use crate::format::{formatted, group_digits, percent, plural};
+use crate::format::{formatted, group_digits, percent, plural, type_label};
 use crate::grid::{GridDelegate, GridEvent, PREVIEW_ROWS};
 use crate::import::{ImportEvent, ImportPanel, Reading};
 use crate::keymap;
@@ -56,8 +58,11 @@ actions!(
         AdjustImport,
         /// Reads the file again from disk, keeping how it's read.
         Reload,
-        /// Escape: closes the "Go to row" field, the file notes or the details.
+        /// Escape: closes the cell inspector, the "Go to row" field, the
+        /// file notes or the details.
         Dismiss,
+        /// Space or a double-click: shows the selected cell's whole value.
+        Inspect,
     ]
 );
 
@@ -92,11 +97,14 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
 const SQL_HEIGHT: f32 = 210.0;
 /// The share of the grid's height the chart panel takes when open.
 const CHART_SHARE: f32 = 0.45;
+/// The most text the cell inspector draws; Copy value still copies it all.
+const INSPECT_MAX_BYTES: usize = 1 << 20;
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         // The panel, find and export shortcuts can be changed, so they're in `keymap`.
         KeyBinding::new(cmd_or_ctrl!("c"), Copy, Some("DataTable")),
+        KeyBinding::new("space", Inspect, Some("DataTable")),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
     ]);
 }
@@ -319,6 +327,161 @@ impl Stamp {
     }
 }
 
+/// The cell inspector: one value in full, opened by a double-click or Space.
+struct Inspector {
+    frame_id: u64,
+    row: u64,
+    col: usize,
+    name: String,
+    sql_type: String,
+    /// `None` while the value loads.
+    value: Option<Result<Inspected, String>>,
+}
+
+/// A value as the inspector shows it. Built on a background thread, so
+/// rendering only clones these shared strings.
+struct Inspected {
+    /// The value as the engine writes it, which Copy value copies; `None` is NULL.
+    text: Option<SharedString>,
+    /// What the inspector draws: `text`, or the value indented when it is
+    /// JSON, cut at [`INSPECT_MAX_BYTES`].
+    shown: SharedString,
+    /// Whether `shown` is JSON, drawn in a monospace font.
+    json: bool,
+    /// Whether `shown` stops short of the whole value.
+    cut: bool,
+}
+
+impl Inspected {
+    /// Shows structured values as indented JSON: the engine's JSON for
+    /// nested types, or text that is a JSON object or array.
+    fn new(value: CellValue) -> Self {
+        let text = value.text.map(SharedString::from);
+        let indented = value
+            .json
+            .as_deref()
+            .or(text.as_deref())
+            .and_then(indent_json);
+        let json = indented.is_some();
+        let whole = indented.as_deref().or(text.as_deref()).unwrap_or_default();
+        let shown = capped(whole, INSPECT_MAX_BYTES);
+        let cut = shown.len() < whole.len();
+        let shown = match &text {
+            // Plain text that fits is drawn as it is, sharing its string.
+            Some(text) if !json && !cut => text.clone(),
+            _ => SharedString::from(shown.to_string()),
+        };
+        Self {
+            text,
+            shown,
+            json,
+            cut,
+        }
+    }
+}
+
+/// Counts copies across every window, since they share one clipboard: a
+/// copy read in the background writes only if no copy came after it.
+static COPY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Claims the next copy's number.
+fn next_copy() -> u64 {
+    COPY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Whether copy `generation` is still the latest, in any window.
+fn is_latest_copy(generation: u64) -> bool {
+    COPY_GENERATION.load(Ordering::Acquire) == generation
+}
+
+/// `text` with each JSON object or array member on its own line, indented
+/// two spaces a level, or `None` when it isn't a JSON object or array: it
+/// must start with `{` or `[`, balance its brackets outside strings and hold
+/// nothing but JSON tokens. Only whitespace changes, so big numbers,
+/// duplicate keys and strings stay exactly as written.
+fn indent_json(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !text.starts_with(['{', '[']) {
+        return None;
+    }
+    // Only real JSON: `[New York]` balances too, but isn't. Parsing to
+    // nothing keeps big numbers and duplicate keys from mattering here.
+    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.extend(std::iter::repeat_n("  ", depth));
+    };
+    let mut out = String::with_capacity(text.len() * 2);
+    // The closing brackets still owed, innermost last.
+    let mut open = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if open.is_empty() && !out.is_empty() {
+            // More after the outermost value closed.
+            return None;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                let close = if c == '{' { '}' } else { ']' };
+                out.push(c);
+                while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                // An empty object or array stays on one line.
+                if chars.next_if_eq(&close).is_some() {
+                    out.push(close);
+                } else {
+                    open.push(close);
+                    newline(&mut out, open.len());
+                }
+            }
+            '}' | ']' => {
+                if open.pop() != Some(c) {
+                    return None;
+                }
+                newline(&mut out, open.len());
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                newline(&mut out, open.len());
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            // Numbers, `true`, `false` and `null`.
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.') => out.push(c),
+            _ => return None,
+        }
+    }
+    (open.is_empty() && !in_string).then_some(out)
+}
+
+/// At most the first `max` bytes of `text`, cut at a character boundary.
+fn capped(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    &text[..end]
+}
+
 /// An export running in the background, shown in the status bar.
 struct Exporting {
     dataset: Arc<Dataset>,
@@ -364,6 +527,14 @@ pub struct Document {
     notes_at: Option<Point<Pixels>>,
     /// Where the open Details popover is anchored, if it is open.
     details_at: Option<Point<Pixels>>,
+    inspector: Option<Inspector>,
+    /// Focused while the inspector is open, so Escape reaches [`Dismiss`].
+    /// Focus moving anywhere else closes the inspector.
+    inspector_focus: FocusHandle,
+    /// Set when the inspector opens; the next render focuses it (it needs the window).
+    focus_inspector: bool,
+    /// Counts clipboard copies, so a row read for an older copy doesn't
+    /// overwrite a newer one.
     busy: Busy,
     apply_generation: u64,
     /// Separate from `apply_generation`, so sorting or filtering while SQL runs
@@ -463,7 +634,16 @@ impl Document {
         let sql = cx.new(|cx| SqlPanel::new(window, cx));
         let import = cx.new(|cx| ImportPanel::new(window, cx));
 
+        let inspector_focus = cx.focus_handle();
         let subscriptions = vec![
+            // Find, Go to row, the SQL drawer and the like take focus; the
+            // inspector gives way rather than linger over them.
+            // Switching to another app blurs it too, so that keeps it open.
+            cx.on_blur(&inspector_focus, window, |this, window, cx| {
+                if window.is_window_active() && this.inspector.take().is_some() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&table, Self::on_grid_event),
             cx.subscribe(&table, Self::on_table_event),
             cx.subscribe(&search, Self::on_search_event),
@@ -501,6 +681,9 @@ impl Document {
             adjusting: false,
             notes_at: None,
             details_at: None,
+            inspector: None,
+            inspector_focus,
+            focus_inspector: false,
             busy: Busy::Idle,
             apply_generation: 0,
             query_generation: 0,
@@ -572,6 +755,7 @@ impl Document {
         self.adjusting = false;
         self.notes_at = None;
         self.details_at = None;
+        self.inspector = None;
         self.busy = Busy::Idle;
         // Results from the old dataset's filters, queries or profiles must not land here.
         self.apply_generation += 1;
@@ -1086,6 +1270,10 @@ impl Document {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.is_some() {
+            self.close_inspector(window, cx);
+            return;
+        }
         if self.notes_at.take().is_some() || self.details_at.take().is_some() {
             cx.notify();
         }
@@ -1250,10 +1438,19 @@ impl Document {
         event: &TableEvent,
         cx: &mut Context<Self>,
     ) {
-        if let TableEvent::SelectCell(_, col) = event
-            && *col > 0
-        {
-            self.select_column(col - 1, cx);
+        let delegate = self.table.read(cx).delegate();
+        match *event {
+            TableEvent::SelectCell(_, col) => {
+                if let Some(col) = delegate.data_col(col) {
+                    self.select_column(col, cx);
+                }
+            }
+            TableEvent::DoubleClickedCell(row, col) => {
+                if let Some(col) = delegate.data_col(col) {
+                    self.inspect_cell(row as u64, col, cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1671,6 +1868,12 @@ impl Document {
 
     // ----- copy and export -------------------------------------------------------
 
+    /// Writes `text` to the clipboard as the latest copy.
+    fn write_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        next_copy();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let selection = self.table.read(cx).selection();
         self.copy_selection(selection, cx);
@@ -1688,26 +1891,132 @@ impl Document {
         }
     }
 
+    /// Copies a cell or a row in full, read in the background, or a
+    /// column's name. A row's values are joined by tabs. A row read that
+    /// finishes after a newer copy leaves the clipboard alone.
     fn copy_selection(&mut self, selection: TableSelection, cx: &mut Context<Self>) {
-        let table = self.table.read(cx);
-        let delegate = table.delegate();
-        let text = match selection {
-            TableSelection::Cell(row, col) if col > 0 => delegate
-                .cell(row as u64, col - 1)
-                .map(|cell| cell.unwrap_or("").to_string()),
-            TableSelection::Row(row) => delegate.row_cells(row as u64).map(|cells| {
-                cells
-                    .iter()
-                    .map(|c| c.as_deref().unwrap_or(""))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            }),
-            TableSelection::Column(col) if col > 0 => self.column_name(col - 1),
-            _ => None,
+        let delegate = self.table.read(cx).delegate();
+        let (row, col) = match selection {
+            TableSelection::Cell(row, col) => match delegate.data_col(col) {
+                Some(col) => (row, Some(col)),
+                None => return,
+            },
+            TableSelection::Row(row) => (row, None),
+            TableSelection::Column(col) => {
+                if let Some(name) = delegate.data_col(col).and_then(|c| self.column_name(c)) {
+                    self.write_clipboard(name, cx);
+                }
+                return;
+            }
+            _ => return,
         };
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let (Some(dataset), Some(frame)) = (self.dataset.clone(), delegate.frame().cloned()) else {
+            return;
+        };
+        let generation = next_copy();
+        cx.spawn(async move |this, cx| {
+            let values = cx
+                .background_spawn(async move { dataset.row_values(&frame, row as u64) })
+                .await;
+            let values = match values {
+                Ok(values) => values,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if is_latest_copy(generation) {
+                            this.notify_error(format!("Couldn't copy: {err:#}"), cx);
+                        }
+                    });
+                    return;
+                }
+            };
+            let text = match col {
+                Some(col) => values
+                    .into_iter()
+                    .nth(col)
+                    .and_then(|v| v.text)
+                    .unwrap_or_default(),
+                None => values
+                    .iter()
+                    .map(|v| v.text.as_deref().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            };
+            let _ = this.update(cx, |_, cx| {
+                if is_latest_copy(generation) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ----- cell inspector --------------------------------------------------------
+
+    /// Space: inspects the selected cell.
+    fn inspect(&mut self, _: &Inspect, _: &mut Window, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        if let TableSelection::Cell(row, col) = table.selection()
+            && let Some(col) = table.delegate().data_col(col)
+        {
+            self.inspect_cell(row as u64, col, cx);
         }
+    }
+
+    /// Opens the inspector on frame column `col` of `row`, reading the
+    /// value in full in the background.
+    fn inspect_cell(&mut self, row: u64, col: usize, cx: &mut Context<Self>) {
+        let delegate = self.table.read(cx).delegate();
+        let (Some(dataset), Some(frame)) = (self.dataset.clone(), delegate.frame().cloned()) else {
+            return;
+        };
+        let Some(column) = frame.columns.get(col) else {
+            return;
+        };
+        self.inspector = Some(Inspector {
+            frame_id: frame.id,
+            row,
+            col,
+            name: column.name.clone(),
+            sql_type: column.sql_type.clone(),
+            value: None,
+        });
+        self.focus_inspector = true;
+        self.notes_at = None;
+        self.details_at = None;
+        let frame_id = frame.id;
+        cx.spawn(async move |this, cx| {
+            let value = cx
+                .background_spawn(async move {
+                    dataset
+                        .row_values(&frame, row)
+                        .map_err(|err| err.to_string())
+                        .and_then(|values| {
+                            values
+                                .into_iter()
+                                .nth(col)
+                                .ok_or_else(|| "The column is gone".to_string())
+                        })
+                        .map(Inspected::new)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Another cell may have been inspected meanwhile.
+                if let Some(inspector) = this.inspector.as_mut()
+                    && (inspector.frame_id, inspector.row, inspector.col) == (frame_id, row, col)
+                {
+                    inspector.value = Some(value);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector = None;
+        self.table.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     fn export(&mut self, _: &Export, window: &mut Window, cx: &mut Context<Self>) {
@@ -2299,9 +2608,7 @@ impl Document {
                                             .hover(|s| s.text_color(cx.theme().foreground))
                                             .child("Copy")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
+                                                this.write_clipboard(copy_text.clone(), cx);
                                                 this.notes_at = None;
                                                 cx.notify();
                                             })),
@@ -2325,6 +2632,113 @@ impl Document {
             position,
             cx,
         ))
+    }
+
+    /// The cell inspector, if it is open: the column, its type and the value
+    /// in a scrolling box, near the top of the window. It takes focus as it
+    /// opens (see `render`), so Escape closes it.
+    fn render_inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let inspector = self.inspector.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let (body, copy) = match &inspector.value {
+            None => (div().text_color(muted).child("Reading…"), None),
+            Some(Err(err)) => (div().text_color(muted).child(err.clone()), None),
+            Some(Ok(Inspected { text: None, .. })) => (
+                div().text_color(muted).italic().child("NULL"),
+                Some(SharedString::default()),
+            ),
+            Some(Ok(Inspected {
+                text: Some(text),
+                shown,
+                json,
+                cut,
+            })) => {
+                let body = div()
+                    .whitespace_normal()
+                    .child(shown.clone())
+                    .when(*json, |this| {
+                        this.font_family(cx.theme().mono_font_family.clone())
+                    })
+                    .when(*cut, |this| {
+                        this.child(
+                            div()
+                                .pt(px(6.))
+                                .text_color(muted)
+                                .child("Showing the first 1 MB. Copy value copies all of it."),
+                        )
+                    });
+                (body, Some(text.clone()))
+            }
+        };
+        let width = (window.viewport_size().width - px(48.)).min(px(640.));
+        let position = point(
+            window.viewport_size().width / 2.,
+            theme::scaled(TOOLBAR_HEIGHT + 24., cx),
+        );
+        Some(
+            deferred(
+                anchored()
+                    .position(position)
+                    .anchor(Anchor::TopCenter)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        v_flex()
+                            .id("cell-inspector")
+                            .track_focus(&self.inspector_focus)
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                this.close_inspector(window, cx);
+                            }))
+                            .w(width)
+                            .p(px(10.))
+                            .gap(px(8.))
+                            .popover_style(cx)
+                            .text_xs()
+                            .text_color(cx.theme().popover_foreground)
+                            .child(
+                                h_flex()
+                                    .pb(px(6.))
+                                    .gap(px(10.))
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(SharedString::from(inspector.name.clone())),
+                                    )
+                                    .child(div().text_color(muted).child(format!(
+                                        "{} · row {}",
+                                        type_label(&inspector.sql_type),
+                                        group_digits(inspector.row + 1)
+                                    )))
+                                    .children(copy.map(|copy| {
+                                        div()
+                                            .id("copy-value")
+                                            .text_color(theme::palette(cx).accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(cx.theme().foreground))
+                                            .child("Copy value")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.write_clipboard(copy.to_string(), cx);
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cell-inspector-value")
+                                    .max_h(px(420.))
+                                    .overflow_y_scroll()
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 
     /// Removable chips for the active sort keys, filters and query.
@@ -2730,6 +3144,31 @@ impl Document {
         self.select_column(col, cx);
     }
 
+    /// Selects row `row`'s cell in the column called `name`, as a click does.
+    pub(crate) fn select_cell_named(
+        &mut self,
+        row: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let columns = self.view.as_ref().map_or(0, |f| f.columns.len());
+        let col = self
+            .view
+            .as_ref()
+            .and_then(|f| f.columns.iter().position(|c| c.name == name))
+            .unwrap_or_else(|| panic!("{} has no column named {name:?}", self.name));
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate();
+            // The grid has a column per data column, plus the row numbers.
+            let grid_col = (0..=columns)
+                .find(|&ix| delegate.data_col(ix) == Some(col))
+                .expect("the column is in the grid");
+            table.set_selected_cell(row, grid_col, cx);
+            table.focus_handle(cx).focus(window, cx);
+        });
+    }
+
     /// What the document is still waiting for, or `None` once everything it
     /// shows has landed: the file, the full load, the profile, the visible
     /// rows and the stats panel's chart.
@@ -2744,6 +3183,9 @@ impl Document {
         }
         if self.exporting.is_some() {
             return Some("exporting");
+        }
+        if self.inspector.as_ref().is_some_and(|i| i.value.is_none()) {
+            return Some("reading the inspected value");
         }
         if self.busy != Busy::Idle {
             return Some(self.busy.label());
@@ -2929,6 +3371,9 @@ impl Render for Document {
         if std::mem::take(&mut self.clear_search_input) {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        if std::mem::take(&mut self.focus_inspector) && self.inspector.is_some() {
+            self.inspector_focus.focus(window, cx);
+        }
         for message in std::mem::take(&mut self.pending_errors) {
             window.push_notification(Notification::error(message), cx);
         }
@@ -3013,6 +3458,7 @@ impl Render for Document {
             .on_action(cx.listener(Self::cancel_load))
             .on_action(cx.listener(Self::go_to_row))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::inspect))
             .on_action(cx.listener(Self::adjust_import))
             .on_action(cx.listener(Self::reload))
             .on_action(
@@ -3032,6 +3478,7 @@ impl Render for Document {
             .children(self.render_header_menu(window, cx))
             .children(self.render_notes(cx))
             .children(self.render_details(cx))
+            .children(self.render_inspector(window, cx))
     }
 }
 
@@ -3043,9 +3490,90 @@ mod tests {
     };
 
     use super::{
-        Choices, ProfileKey, Reading, SqlMark, Stamp, describe_filter, landed_epoch,
-        sql_moves_epoch, strip_text,
+        Choices, Inspected, ProfileKey, Reading, SqlMark, Stamp, capped, describe_filter,
+        indent_json, landed_epoch, sql_moves_epoch, strip_text,
     };
+
+    #[test]
+    fn the_inspector_indents_json() {
+        // What the inspector draws, whether as JSON, and what Copy value copies.
+        let inspected = |text: Option<&str>, json: Option<&str>| {
+            let value = Inspected::new(da_core::CellValue {
+                text: text.map(Into::into),
+                json: json.map(Into::into),
+            });
+            (
+                value.shown.to_string(),
+                value.json,
+                value.text.map(|t| t.to_string()),
+            )
+        };
+        // A struct's JSON from the engine; Copy value copies the engine's text.
+        assert_eq!(
+            inspected(Some("{'a': 1}"), Some(r#"{"a":1}"#)),
+            ("{\n  \"a\": 1\n}".into(), true, Some("{'a': 1}".into()))
+        );
+        // Text that is a JSON array.
+        assert_eq!(
+            inspected(Some("[1,2]"), None),
+            ("[\n  1,\n  2\n]".into(), true, Some("[1,2]".into()))
+        );
+        // Plain text, a bare JSON number and text that only looks like JSON stay as they are.
+        assert_eq!(
+            inspected(Some("hello"), None),
+            ("hello".into(), false, Some("hello".into()))
+        );
+        assert_eq!(
+            inspected(Some("42"), Some("42")),
+            ("42".into(), false, Some("42".into()))
+        );
+        assert_eq!(
+            inspected(Some("[oops"), None),
+            ("[oops".into(), false, Some("[oops".into()))
+        );
+        assert_eq!(inspected(None, None), (String::new(), false, None));
+    }
+
+    #[test]
+    fn indenting_json_changes_only_whitespace() {
+        // Big numbers aren't rounded and duplicate keys aren't merged.
+        let text = r#"{"n": 18446744073709551617, "a": 1, "a": 2.50}"#;
+        assert_eq!(
+            indent_json(text).as_deref(),
+            Some("{\n  \"n\": 18446744073709551617,\n  \"a\": 1,\n  \"a\": 2.50\n}")
+        );
+        // Brackets, commas, colons and escaped quotes inside strings are left alone.
+        let text = r#"["a, [b]: {c}", "say \"hi\", ok\\", true]"#;
+        assert_eq!(
+            indent_json(text).as_deref(),
+            Some("[\n  \"a, [b]: {c}\",\n  \"say \\\"hi\\\", ok\\\\\",\n  true\n]")
+        );
+        // Nesting indents a level; empty containers stay on one line.
+        assert_eq!(
+            indent_json(r#"{"a":[1,{}],"b":[ ]}"#).as_deref(),
+            Some("{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}")
+        );
+        // Unbalanced, mismatched, trailing or non-JSON text isn't JSON.
+        for text in [
+            "[1, 2",
+            "[1}",
+            "{\"a\": 1}}",
+            "[1] [2]",
+            "[\"open]",
+            "{'a': 1}",
+            "[New York]",
+            "plain",
+        ] {
+            assert_eq!(indent_json(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn capped_text_ends_on_a_character() {
+        assert_eq!(capped("short", 10), "short");
+        assert_eq!(capped("héllo", 2), "h");
+        assert_eq!(capped("héllo", 3), "hé");
+    }
 
     #[test]
     fn a_change_on_disk_is_a_new_time_or_size() {

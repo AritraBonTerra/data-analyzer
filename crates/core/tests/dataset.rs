@@ -800,3 +800,45 @@ fn rejects_unknown_files() {
     );
     assert!(err.is_err());
 }
+
+#[test]
+fn row_values_come_back_whole() {
+    let s = Scratch::new();
+    let ds = s.open(&s.write("t.csv", "a\n1\n"));
+    let SqlOutcome::Rows(frame) = ds
+        .query(
+            "SELECT * FROM (VALUES \
+             (repeat('x', 10000), [1, 2, 3], NULL::VARCHAR, {'a': 1, 'b': 'two'}, 0.1::DOUBLE), \
+             ('short', [4], 'set', NULL, 2.5)) t(long, list, maybe, s, f)",
+        )
+        .unwrap()
+    else {
+        panic!("no rows");
+    };
+
+    // The grid's text is cut and counts list items; the full value is not.
+    let grid = &ds.fetch(&frame, 0, 1).unwrap().rows[0];
+    assert!(grid[0].as_ref().unwrap().len() < 10_000);
+    assert_eq!(grid[1].as_deref(), Some("3 items · [1, 2, 3]"));
+
+    let row = ds.row_values(&frame, 0).unwrap();
+    assert_eq!(row[0].text.as_ref().map(String::len), Some(10_000));
+    assert_eq!(row[0].json, None);
+    assert_eq!(row[1].text.as_deref(), Some("[1, 2, 3]"));
+    assert_eq!(row[1].json.as_deref(), Some("[1,2,3]"));
+    assert_eq!(row[2].text, None);
+    let json: serde_json::Value = serde_json::from_str(row[3].json.as_deref().unwrap()).unwrap();
+    assert_eq!(json, serde_json::json!({"a": 1, "b": "two"}));
+    // Floats keep their 12 significant digits.
+    assert_eq!(row[4].text.as_deref(), Some("0.1"));
+
+    let second = ds.row_values(&frame, 1).unwrap();
+    assert_eq!(second[0].text.as_deref(), Some("short"));
+    assert_eq!(second[1].text.as_deref(), Some("[4]"));
+    // A NULL struct has no JSON either.
+    assert_eq!(
+        (second[3].text.clone(), second[3].json.clone()),
+        (None, None)
+    );
+    assert!(ds.row_values(&frame, 2).is_err());
+}

@@ -120,6 +120,15 @@ pub struct Page {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
+/// One value of a row in full, from [`Dataset::row_values`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellValue {
+    /// The value as text, uncut; `None` is SQL NULL.
+    pub text: Option<String>,
+    /// The value as JSON, for structs, lists, maps, JSON and VARIANT.
+    pub json: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum SqlOutcome {
     Rows(Frame),
@@ -1027,7 +1036,7 @@ impl Dataset {
         }
     }
 
-    /// Reads `limit` rows starting at `offset`, as text.
+    /// Reads `limit` rows starting at `offset`, as text cut to fit a grid cell.
     pub fn fetch(&self, frame: &Frame, offset: u64, limit: u64) -> Result<Page> {
         let mut page = Page {
             offset,
@@ -1040,24 +1049,7 @@ impl Dataset {
         let select = frame
             .columns
             .iter()
-            .map(|c| {
-                let col = quote_ident(&c.name);
-                // Floats print with 12 significant digits: full round-trip text is
-                // long, and a truncated `5.8109…e-05` hides its exponent.
-                if c.format.is_some() {
-                    format!("CAST({col} AS DOUBLE)")
-                } else if is_float(&c.sql_type) {
-                    format!("printf('%.12g', {col})")
-                } else if is_list(&c.sql_type) {
-                    // `2 items · [a, b]`: how many first, then the items.
-                    format!(
-                        "len({col}) || CASE len({col}) WHEN 1 THEN ' item · ' ELSE ' items · ' END \
-                         || left(CAST({col} AS VARCHAR), {MAX_CELL_CHARS})"
-                    )
-                } else {
-                    format!("left(CAST({col} AS VARCHAR), {MAX_CELL_CHARS})")
-                }
-            })
+            .map(|c| cell_expr(c, false))
             .collect::<Vec<_>>()
             .join(", ");
         let mut stmt = conn.prepare(&format!(
@@ -1071,14 +1063,53 @@ impl Dataset {
                     .columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| match c.format {
-                        Some(format) => Ok(row.get::<_, Option<f64>>(i)?.map(|v| format.render(v))),
-                        None => row.get::<_, Option<String>>(i),
-                    })
+                    .map(|(i, c)| read_cell(row, i, c))
                     .collect::<duckdb::Result<_>>()?,
             );
         }
         Ok(page)
+    }
+
+    /// Every value of one row in full, for copying and the cell inspector:
+    /// nothing is cut, and nested values come with their JSON too.
+    pub fn row_values(&self, frame: &Frame, row: u64) -> Result<Vec<CellValue>> {
+        if frame.columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection()?;
+        // Each column gives two values: its text, then its JSON or NULL.
+        let select = frame
+            .columns
+            .iter()
+            .map(|c| {
+                let json = if is_nested(&c.sql_type) {
+                    format!("CAST(to_json({}) AS VARCHAR)", quote_ident(&c.name))
+                } else {
+                    "NULL::VARCHAR".into()
+                };
+                format!("{}, {json}", cell_expr(c, true))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {select} FROM {} LIMIT 1 OFFSET {row}",
+            frame.relation
+        ))?;
+        let mut rows = stmt.query([])?;
+        let Some(values) = rows.next()? else {
+            bail!("Row {} is past the end", row + 1);
+        };
+        frame
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                Ok(CellValue {
+                    text: read_cell(values, 2 * i, c)?,
+                    json: values.get(2 * i + 1)?,
+                })
+            })
+            .collect()
     }
 
     /// Sorts and filters `base` into a new frame. A newer call cancels an older
@@ -1481,6 +1512,49 @@ fn is_float(sql_type: &str) -> bool {
 /// Whether a DuckDB type is a list or an array, like `BIGINT[]`.
 pub(crate) fn is_list(sql_type: &str) -> bool {
     sql_type.ends_with(']')
+}
+
+/// Whether a DuckDB type holds structured values that read better as JSON:
+/// structs, lists, maps, JSON and VARIANT.
+fn is_nested(sql_type: &str) -> bool {
+    let upper = sql_type.to_ascii_uppercase();
+    is_list(&upper)
+        || upper.starts_with("STRUCT")
+        || upper.starts_with("MAP")
+        || upper == "JSON"
+        || upper == "VARIANT"
+}
+
+/// The SQL that reads column `c` as text. Floats print with 12 significant
+/// digits (full round-trip text is long, and a cut `5.8109…e-05` hides its
+/// exponent) and formatted numbers come back as doubles for [`read_cell`] to
+/// render. For the grid (`full` false) text is cut to [`MAX_CELL_CHARS`] and
+/// lists lead with how many items they hold; `full` gives the whole value.
+fn cell_expr(c: &Column, full: bool) -> String {
+    let col = quote_ident(&c.name);
+    if c.format.is_some() {
+        format!("CAST({col} AS DOUBLE)")
+    } else if is_float(&c.sql_type) {
+        format!("printf('%.12g', {col})")
+    } else if full {
+        format!("CAST({col} AS VARCHAR)")
+    } else if is_list(&c.sql_type) {
+        // `2 items · [a, b]`: how many first, then the items.
+        format!(
+            "len({col}) || CASE len({col}) WHEN 1 THEN ' item · ' ELSE ' items · ' END \
+             || left(CAST({col} AS VARCHAR), {MAX_CELL_CHARS})"
+        )
+    } else {
+        format!("left(CAST({col} AS VARCHAR), {MAX_CELL_CHARS})")
+    }
+}
+
+/// Reads value `i` of `row`, selected by [`cell_expr`] for column `c`.
+fn read_cell(row: &duckdb::Row<'_>, i: usize, c: &Column) -> duckdb::Result<Option<String>> {
+    match c.format {
+        Some(format) => Ok(row.get::<_, Option<f64>>(i)?.map(|v| format.render(v))),
+        None => row.get(i),
+    }
 }
 
 fn format_reader(function: &str, path: &str, options: &[&str]) -> String {

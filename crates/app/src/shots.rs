@@ -34,7 +34,7 @@ use gpui_kit::{
 
 use da_core::{Aggregate, ChartKind, ChartSpec, Filter, FilterOp, ReadAs};
 
-use crate::document::{AdjustImport, Document, ToggleChart, ToggleStats};
+use crate::document::{AdjustImport, Dismiss, Document, Inspect, ToggleChart, ToggleStats};
 use crate::recent::RecentStore;
 use crate::settings::{self, Appearance, SettingsStore};
 use crate::settings_window::{Page, SettingsView};
@@ -57,6 +57,7 @@ fn scenarios() -> Vec<Scenario> {
     let guessed_times = "crates/core/tests/fixtures/ambiguous_datetimes.csv";
     let wide = format!("{MESSY}/07_wide_months.csv");
     let envelope = format!("{MESSY}/30_api_envelope.json");
+    let nested = format!("{MESSY}/31_nested.jsonl");
     let months = [
         "Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026", "May 2026", "Jun 2026",
     ];
@@ -429,6 +430,19 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::new("json-envelope", &envelope),
         Scenario::new("json-notes", &envelope).with(|doc, window, cx| doc.show_notes(window, cx)),
         Scenario::new("parquet-nested", format!("{MESSY}/40_nested.parquet")),
+        // The cell inspector on a list of structs, opened with Space, and
+        // closed again with Escape.
+        Scenario::new("inspector-json", &nested)
+            .with(|doc, window, cx| doc.select_cell_named(0, "items", window, cx))
+            .action(Inspect),
+        Scenario::new("inspector-json-light", &nested)
+            .light()
+            .with(|doc, window, cx| doc.select_cell_named(2, "customer.address.city", window, cx))
+            .action(Inspect),
+        Scenario::new("inspector-closed", &nested)
+            .with(|doc, window, cx| doc.select_cell_named(0, "items", window, cx))
+            .action(Inspect)
+            .action(Dismiss),
         Scenario::new("json-chart", &envelope)
             .action(ToggleChart)
             .with(chart(ChartKind::Bar, "customer.tier", &["total"], None)),

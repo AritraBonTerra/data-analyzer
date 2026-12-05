@@ -8,3 +8,6 @@ duckdb = { version = "~1.20001", features = ["bundled", "parquet", "json"] }
 calamine = "0.37"
 anyhow = "1"
 libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"

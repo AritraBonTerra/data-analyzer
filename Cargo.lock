@@ -1549,6 +1549,7 @@ dependencies = [
  "calamine",
  "duckdb",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

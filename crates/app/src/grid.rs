@@ -186,13 +186,10 @@ impl GridDelegate {
         self.profiles.get(col).and_then(|p| p.as_ref())
     }
 
-    /// Text of a loaded cell, `Some(None)` for NULL, `None` if not loaded.
-    pub fn cell(&self, row: u64, col: usize) -> Option<Option<&str>> {
-        self.cache.cell(row, col)
-    }
-
-    pub fn row_cells(&self, row: u64) -> Option<&[Option<String>]> {
-        self.cache.row(row)
+    /// The frame column shown in grid column `col_ix`, or `None` for the
+    /// row-number gutter. Every grid-to-frame column lookup goes through here.
+    pub fn data_col(&self, col_ix: usize) -> Option<usize> {
+        col_ix.checked_sub(1)
     }
 
     /// Requests the pages covering `visible` (plus a prefetch) in the background.
