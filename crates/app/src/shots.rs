@@ -68,6 +68,11 @@ fn scenarios() -> Vec<Scenario> {
             .collect::<Vec<_>>()
             .join("\n"),
     );
+    let changing = generated(
+        "changing.csv",
+        "name,city\nAda,London\nGrace,New York\n".into(),
+    );
+    let reloading = generated("reloading.csv", "name,city\nZoë,Köln\nAda,London\n".into());
     let words = generated(
         "text-only.csv",
         "name,city\nAda,London\nGrace,New York\nEdsger,Austin\nBarbara,Boston".into(),
@@ -114,6 +119,29 @@ fn scenarios() -> Vec<Scenario> {
             .settings_with(shortcuts_page)
             .settings_with(|view, window, cx| view.start_recording("find", window, cx))
             .settings_with(press("cmd-shift-e")),
+        // A file appended to while open, noticed when its window is active again.
+        Scenario::new("changed-on-disk", &changing).with(|doc, _, cx| {
+            let mut text = std::fs::read_to_string(doc.path()).unwrap();
+            text.push_str("Linus,Helsinki\n");
+            std::fs::write(doc.path(), text).unwrap();
+            doc.check_disk(cx);
+        }),
+        // Reload after a row was appended: the row shows, and the file is
+        // still read as Windows-1252, as chosen (so `ë` stays `Ã«`).
+        Scenario::new("reload-keeps-import", &reloading)
+            .action(AdjustImport)
+            .with(|doc, _, cx| {
+                doc.import_panel().update(cx, |panel, cx| {
+                    panel.set_encoding(da_core::Encoding::Windows1252, cx);
+                    panel.apply(cx);
+                })
+            })
+            .with(|doc, _, _| {
+                let mut text = std::fs::read_to_string(doc.path()).unwrap();
+                text.push_str("Linus,Helsinki\n");
+                std::fs::write(doc.path(), text).unwrap();
+            })
+            .action(document::Reload),
         Scenario::new("report-preamble", &report),
         Scenario::new("report-preamble-light", &report).light(),
         Scenario::new("report-notes", &report).with(|doc, window, cx| doc.show_notes(window, cx)),

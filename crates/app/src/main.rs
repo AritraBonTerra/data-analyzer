@@ -51,8 +51,8 @@ use gpui_kit::*;
 use serde::Deserialize;
 
 use crate::document::{
-    AdjustImport, ClearFilters, Export, ExportAs, ExportKind, Find, ShowFileData, ToggleChart,
-    ToggleSql, ToggleStats,
+    AdjustImport, ClearFilters, Export, ExportAs, ExportKind, Find, Reload, ShowFileData,
+    ToggleChart, ToggleSql, ToggleStats,
 };
 use crate::recent::RecentStore;
 use crate::settings::{OpenSettings, ResetZoom, ZoomIn, ZoomOut};
@@ -429,11 +429,13 @@ fn rebuild_menus(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Close Window", CloseWindow),
         MenuItem::separator(),
+        MenuItem::action("Reload", Reload),
         MenuItem::action("Adjust Import…", AdjustImport).disabled(!adjust),
         MenuItem::separator(),
         MenuItem::action("Export…", Export),
         MenuItem::submenu(Menu::new("Export As").items([
             MenuItem::action("CSV…", ExportAs(ExportKind::Csv)),
+            MenuItem::action("TSV…", ExportAs(ExportKind::Tsv)),
             MenuItem::action("Parquet…", ExportAs(ExportKind::Parquet)),
             MenuItem::action("JSON Lines…", ExportAs(ExportKind::Json)),
         ])),

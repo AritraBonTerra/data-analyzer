@@ -160,6 +160,10 @@ pub struct ProfileTicket(pub(crate) u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DistributionTicket(pub(crate) u64);
 
+/// Orders exports; see [`Dataset::export_ticket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportTicket(u64);
+
 /// Returned (inside `anyhow::Error`) when work was cancelled or superseded.
 /// Check with `err.is::<Cancelled>()` and ignore it.
 #[derive(Debug)]
@@ -255,12 +259,15 @@ pub struct Dataset {
     pub(crate) summary_interrupt: Slot,
     pub(crate) sketch_interrupt: Slot,
     pub(crate) distribution_interrupt: Slot,
+    export_interrupt: Slot,
     /// The most recently issued [`QueryTicket`]; older tickets are stale.
     latest_query: AtomicU64,
     /// The most recently issued [`ProfileTicket`]; older tickets are stale.
     pub(crate) latest_profile: AtomicU64,
     /// The most recently issued [`DistributionTicket`]; older tickets are stale.
     pub(crate) latest_distribution: AtomicU64,
+    /// The most recently issued [`ExportTicket`]; older tickets are stale.
+    latest_export: AtomicU64,
     notice: Mutex<Option<String>>,
     unused: Unused,
 }
@@ -336,9 +343,11 @@ impl Dataset {
             summary_interrupt: Mutex::new(None),
             sketch_interrupt: Mutex::new(None),
             distribution_interrupt: Mutex::new(None),
+            export_interrupt: Mutex::new(None),
             latest_query: AtomicU64::new(0),
             latest_profile: AtomicU64::new(0),
             latest_distribution: AtomicU64::new(0),
+            latest_export: AtomicU64::new(0),
             notice: Mutex::new(None),
             unused: Unused::default(),
         };
@@ -1196,20 +1205,111 @@ impl Dataset {
         cancel(&self.latest_distribution, &[&self.distribution_interrupt]);
     }
 
-    /// Writes every row of `frame` to `path`.
-    pub fn export(&self, frame: &Frame, path: &Path, format: ExportFormat) -> Result<()> {
-        let options = match format {
-            ExportFormat::Csv => "FORMAT csv, HEADER true",
-            ExportFormat::Tsv => "FORMAT csv, HEADER true, DELIMITER '\t'",
-            ExportFormat::Parquet => "FORMAT parquet, COMPRESSION zstd",
-            ExportFormat::Json => "FORMAT json",
+    /// Writes every row of `frame` to `path`, calling `progress` with
+    /// 0.0–1.0 as it goes.
+    pub fn export(
+        &self,
+        frame: &Frame,
+        path: &Path,
+        format: ExportFormat,
+        progress: &(dyn Fn(f32) + Sync),
+    ) -> Result<()> {
+        self.export_with(self.export_ticket(), frame, path, format, progress)
+    }
+
+    /// Claims the next export slot, as [`Dataset::query_ticket`] does for
+    /// SQL: take it on the UI thread, then pass it to
+    /// [`Dataset::export_with`] on a worker, so a cancel that lands before
+    /// the worker starts still stops it.
+    pub fn export_ticket(&self) -> ExportTicket {
+        ExportTicket(self.latest_export.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Like [`Dataset::export`], but returns [`Cancelled`] without writing if
+    /// a newer ticket was issued or the export was cancelled first. Rows go to
+    /// a new `.da-export-<id>.partial` next to `path`, renamed over `path`
+    /// once complete, so a failed or cancelled export never leaves half a file
+    /// or touches one already at `path`, and two exports to one name never
+    /// share a staging file. The short name keeps a long `path` exportable.
+    pub fn export_with(
+        &self,
+        ticket: ExportTicket,
+        frame: &Frame,
+        path: &Path,
+        format: ExportFormat,
+        progress: &(dyn Fn(f32) + Sync),
+    ) -> Result<()> {
+        // DuckDB takes the path as text, so a name that isn't would be
+        // written somewhere else.
+        let Some(target) = path.to_str() else {
+            bail!(
+                "can't export to {}: its name isn't valid UTF-8",
+                path.display()
+            );
         };
-        self.connection()?.execute_batch(&format!(
-            "COPY (SELECT * FROM {}) TO {} ({options})",
-            frame.relation,
-            quote_str(&path.to_string_lossy())
-        ))?;
-        Ok(())
+        let conn = self.connection()?;
+        conn.set_query_progress_tracking(true)?;
+        let latest =
+            Latest::start_with(&self.export_interrupt, &conn, &self.latest_export, ticket.0)?;
+        let mut options = match format {
+            ExportFormat::Csv => "FORMAT csv, HEADER true".to_string(),
+            ExportFormat::Tsv => "FORMAT csv, HEADER true, DELIMITER '\t'".to_string(),
+            ExportFormat::Parquet => "FORMAT parquet, COMPRESSION zstd".to_string(),
+            ExportFormat::Json => "FORMAT json".to_string(),
+        };
+        // DuckDB picks text compression from the extension, which the
+        // `.partial` name hides, so name it from the final one.
+        let extension = path.extension().and_then(|e| e.to_str());
+        let compression = match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("gz") => Some("gzip"),
+            Some("zst") => Some("zstd"),
+            _ => None,
+        };
+        if let Some(compression) = compression.filter(|_| format != ExportFormat::Parquet) {
+            options.push_str(&format!(", COMPRESSION {compression}"));
+        }
+        let partial = Path::new(target)
+            .with_file_name(format!(
+                ".da-export-{}-{}.partial",
+                std::process::id(),
+                self.next_id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        // Claim the staging name first, so a file already there is never
+        // overwritten and only this export removes or renames it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .with_context(|| format!("couldn't write {}", path.display()))?;
+        let written = run_with_progress(
+            &conn,
+            &format!(
+                "COPY (SELECT * FROM {}) TO {} ({options})",
+                frame.relation,
+                quote_str(&partial)
+            ),
+            progress,
+        );
+        // A cancel that lands before the COPY starts is forgotten by DuckDB,
+        // so the slot, not the result, says whether it was cancelled.
+        let renamed = latest.finish(written).and_then(|()| {
+            std::fs::rename(&partial, path)
+                .with_context(|| format!("couldn't write {}", path.display()))
+        });
+        if renamed.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        } else {
+            progress(1.0);
+        }
+        renamed
+    }
+
+    /// Stops a running [`Dataset::export_with`] and voids tickets whose
+    /// workers haven't started yet; they return [`Cancelled`].
+    pub fn cancel_export(&self) {
+        cancel(&self.latest_export, &[&self.export_interrupt]);
     }
 }
 

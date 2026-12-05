@@ -398,7 +398,7 @@ fn a_dotted_column_works_everywhere() {
     let csv = temp_path(".csv");
     opened
         .dataset
-        .export(&filtered, &csv, ExportFormat::Csv)
+        .export(&filtered, &csv, ExportFormat::Csv, &|_| {})
         .unwrap();
     opened.written.push(csv.clone());
     let text = std::fs::read_to_string(&csv).unwrap();

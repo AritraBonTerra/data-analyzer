@@ -197,13 +197,98 @@ fn parquet_is_ready_immediately() {
     let pq = s.0.join("out.parquet");
     let ds = s.open(&csv);
     let frame = ds.materialize(&|_| {}).unwrap();
-    ds.export(&frame, &pq, ExportFormat::Parquet).unwrap();
+    ds.export(&frame, &pq, ExportFormat::Parquet, &|_| {})
+        .unwrap();
 
     let ds = s.open(&pq);
     assert!(ds.is_loaded());
     let frame = ds.frame().unwrap();
     assert_eq!(frame.rows, Some(3));
     assert_eq!(cells(&ds.fetch(&frame, 1, 1).unwrap()), [["2", "b"]]);
+}
+
+/// Whether an export left a staging file (`.da-export-*.partial`) beside `path`.
+fn partial_left(path: &Path) -> bool {
+    std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with(".da-export-"))
+}
+
+#[test]
+fn every_export_format_round_trips_with_progress() {
+    let s = Scratch::new();
+    let csv = s.write("src.csv", "n,s\n1,a\n2,b\n3,\"c, d\"\n");
+    let ds = s.open(&csv);
+    let frame = ds.materialize(&|_| {}).unwrap();
+    for format in [
+        ExportFormat::Csv,
+        ExportFormat::Tsv,
+        ExportFormat::Parquet,
+        ExportFormat::Json,
+    ] {
+        let out = s.0.join(format!("out.{}", format.extension()));
+        let last = std::sync::Mutex::new(0.0);
+        ds.export(&frame, &out, format, &|p| *last.lock().unwrap() = p)
+            .unwrap();
+        assert_eq!(*last.lock().unwrap(), 1.0, "{format:?}");
+        assert!(!partial_left(&out), "{format:?}");
+        let back = s.open(&out);
+        assert_eq!(
+            back.materialize(&|_| {}).unwrap().rows,
+            Some(3),
+            "{format:?}"
+        );
+    }
+    let tsv = std::fs::read_to_string(s.0.join("out.tsv")).unwrap();
+    assert!(tsv.starts_with("n\ts\n1\ta\n"), "{tsv:?}");
+
+    // Compressed by the final name, not the `.partial` one written first.
+    for name in ["out.csv.gz", "OUT.CSV.GZ"] {
+        let gz = s.0.join(name);
+        ds.export(&frame, &gz, ExportFormat::Csv, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(&gz).unwrap()[..2], [0x1f, 0x8b], "{name}");
+    }
+
+    // A file that happens to have the old staging name is left alone.
+    let other = s.write("mine.csv.partial", "not ours");
+    ds.export(&frame, &s.0.join("mine.csv"), ExportFormat::Csv, &|_| {})
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "not ours");
+
+    // A name near the filesystem's limit still exports.
+    let long = s.0.join(format!("{}.csv", "x".repeat(247)));
+    ds.export(&frame, &long, ExportFormat::Csv, &|_| {})
+        .unwrap();
+    assert!(long.exists() && !partial_left(&long));
+}
+
+#[test]
+fn a_cancelled_export_leaves_no_file_and_keeps_the_old_one() {
+    let s = Scratch::new();
+    let csv = s.write("src.csv", "n\n1\n");
+    let ds = s.open(&csv);
+    // Enough rows that the export is still running when progress first reports.
+    let SqlOutcome::Rows(big) = ds.query("SELECT range AS n FROM range(2000000)").unwrap() else {
+        panic!("expected rows");
+    };
+    let out = s.write("out.csv", "keep me");
+    let err = ds
+        .export(&big, &out, ExportFormat::Csv, &|_| ds.cancel_export())
+        .unwrap_err();
+    assert!(err.is::<Cancelled>(), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep me");
+    assert!(!partial_left(&out));
+
+    // A cancel that lands before the worker starts stops it too.
+    let fresh = s.0.join("fresh.csv");
+    let ticket = ds.export_ticket();
+    ds.cancel_export();
+    let err = ds
+        .export_with(ticket, &big, &fresh, ExportFormat::Csv, &|_| {})
+        .unwrap_err();
+    assert!(err.is::<Cancelled>(), "{err:#}");
+    assert!(!fresh.exists() && !partial_left(&fresh));
 }
 
 #[test]
@@ -594,7 +679,7 @@ fn tsv_export_round_trips() {
     let s = Scratch::new();
     let (ds, frame) = numbers(&s);
     let out = s.0.join("out.tsv");
-    ds.export(&frame, &out, ExportFormat::Tsv).unwrap();
+    ds.export(&frame, &out, ExportFormat::Tsv, &|_| {}).unwrap();
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.starts_with("n\tlabel\tday\n"), "{text}");
     let back = s.open(&out);
@@ -645,7 +730,7 @@ fn exports_filtered_view() {
     };
     let view = ds.apply(&base, &spec).unwrap();
     let out = s.0.join("out.csv");
-    ds.export(&view, &out, ExportFormat::Csv).unwrap();
+    ds.export(&view, &out, ExportFormat::Csv, &|_| {}).unwrap();
     let text = std::fs::read_to_string(out).unwrap();
     assert_eq!(text.lines().count(), 4, "{text}");
     assert!(text.starts_with("n,label,day"));

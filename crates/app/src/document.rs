@@ -3,9 +3,9 @@
 //! dataset call runs on the background executor; results are matched against
 //! generation counters so stale work is dropped.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use da_core::{
     Cancelled, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter, Distribution,
@@ -54,6 +54,8 @@ actions!(
         CopyRow,
         GoToRow,
         AdjustImport,
+        /// Reads the file again from disk, keeping how it's read.
+        Reload,
         /// Escape: closes the "Go to row" field, the file notes or the details.
         Dismiss,
     ]
@@ -63,6 +65,7 @@ actions!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ExportKind {
     Csv,
+    Tsv,
     Parquet,
     Json,
 }
@@ -71,6 +74,7 @@ impl From<ExportKind> for ExportFormat {
     fn from(kind: ExportKind) -> Self {
         match kind {
             ExportKind::Csv => ExportFormat::Csv,
+            ExportKind::Tsv => ExportFormat::Tsv,
             ExportKind::Parquet => ExportFormat::Parquet,
             ExportKind::Json => ExportFormat::Json,
         }
@@ -126,7 +130,6 @@ enum Busy {
     Filtering,
     Searching,
     Querying,
-    Exporting,
     Reading,
 }
 
@@ -138,7 +141,6 @@ impl Busy {
             Busy::Filtering => "Filtering…",
             Busy::Searching => "Searching…",
             Busy::Querying => "Running query…",
-            Busy::Exporting => "Exporting…",
             Busy::Reading => "Reading values…",
         }
     }
@@ -281,6 +283,38 @@ impl SqlMark {
     }
 }
 
+/// What a file looked like on disk, to notice when it changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    /// The file's stamp now; `None` for a folder or a file that's gone.
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+
+    /// `now`, if the file changed since `self`. A file that's gone has
+    /// nothing to reload, so it doesn't count.
+    fn changed(self, now: Option<Self>) -> Option<Self> {
+        now.filter(|now| *now != self)
+    }
+}
+
+/// An export running in the background, shown in the status bar.
+struct Exporting {
+    dataset: Arc<Dataset>,
+    progress: f32,
+    /// Which export this is; progress and results of another are dropped.
+    generation: u64,
+}
+
 pub struct Document {
     focus_handle: FocusHandle,
     path: PathBuf,
@@ -300,6 +334,13 @@ pub struct Document {
     spec: ViewSpec,
     load: Load,
     notice: Option<String>,
+    /// The file on disk when it was last opened, or when the user dismissed
+    /// a change to it; `None` for a folder.
+    stamp: Option<Stamp>,
+    /// The file's newer stamp, once a check found it changed on disk.
+    changed_on_disk: Option<Stamp>,
+    exporting: Option<Exporting>,
+    export_generation: u64,
     /// The file's parts (tables and sheets), shown as tabs.
     parts: Vec<Part>,
     /// The open part, or `None` until the first open picks one.
@@ -438,6 +479,10 @@ impl Document {
             spec: ViewSpec::default(),
             load: Load::Done,
             notice: None,
+            stamp: None,
+            changed_on_disk: None,
+            exporting: None,
+            export_generation: 0,
             parts: Vec::new(),
             part: None,
             choices: Choices::default(),
@@ -507,6 +552,9 @@ impl Document {
         self.profile = None;
         self.profiling = None;
         self.load = Load::Done;
+        self.changed_on_disk = None;
+        // No disk checks until the reopen takes a new stamp.
+        self.stamp = None;
         self.selected_column = None;
         self.part = part;
         self.adjusting = false;
@@ -537,9 +585,11 @@ impl Document {
                         cache_dir: platform::cache_dir(),
                         ..options
                     };
+                    // Before reading, so a change made while opening shows.
+                    let stamp = Stamp::of(&path);
                     let dataset = Dataset::open(&path, &options)?;
                     let frame = dataset.frame()?;
-                    Ok::<_, anyhow::Error>((Arc::new(dataset), frame))
+                    Ok::<_, anyhow::Error>((Arc::new(dataset), frame, stamp))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -547,7 +597,8 @@ impl Document {
                     return;
                 }
                 match opened {
-                    Ok((dataset, frame)) => {
+                    Ok((dataset, frame, stamp)) => {
+                        this.stamp = stamp;
                         this.parts = dataset.parts().to_vec();
                         this.part = Some(dataset.part());
                         // File > Adjust Import… follows whether there is a plan.
@@ -584,6 +635,43 @@ impl Document {
             self.choices.switch_part();
             self.open_part(Some(ix), cx);
         }
+    }
+
+    /// Reads the file again, as it is on disk now, with the same part and
+    /// import choices. Sort, filters and SQL results go, as on every reopen.
+    fn reload(&mut self, _: &Reload, _: &mut Window, cx: &mut Context<Self>) {
+        // A cached Excel workbook must be dropped here, so the reload re-reads the file.
+        self.open_part(self.part, cx);
+    }
+
+    /// Checks in the background whether the file changed on disk since it
+    /// was opened, and if so offers to reload it. Called when the window
+    /// becomes active.
+    pub(crate) fn check_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(stamp) = self.stamp else {
+            return;
+        };
+        let path = self.path.clone();
+        let generation = self.open_generation;
+        cx.spawn(async move |this, cx| {
+            let now = cx.background_spawn(async move { Stamp::of(&path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                // A reopen since the check started takes its own stamp.
+                if this.open_generation == generation && this.stamp == Some(stamp) {
+                    this.changed_on_disk = stamp.changed(now);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Hides the changed-on-disk notice until the file changes again.
+    fn dismiss_change(&mut self, cx: &mut Context<Self>) {
+        if let Some(now) = self.changed_on_disk.take() {
+            self.stamp = Some(now);
+        }
+        cx.notify();
     }
 
     /// Loads a CSV/JSON file fully, reporting progress to the status bar.
@@ -1518,11 +1606,11 @@ impl Document {
                 self.open_part(None, cx);
             }
             ImportEvent::Reset => self.reset_import(cx),
-            ImportEvent::Cancel => {
-                self.adjusting = false;
-                self.table.read(cx).focus_handle(cx).focus(window, cx);
-            }
+            ImportEvent::Cancel => self.adjusting = false,
         }
+        // Every event closes the panel; the grid takes focus back so the
+        // document's shortcuts (⌘R, ⌘F…) work without a click.
+        self.table.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -1616,11 +1704,19 @@ impl Document {
     }
 
     /// Asks for a destination with the native save panel, then writes the
-    /// current view there. The format follows the chosen extension.
+    /// current view there, with progress and Cancel in the status bar. The
+    /// format follows the chosen extension. One export runs at a time.
     fn export_as(&mut self, action: &ExportAs, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(dataset), Some(frame)) = (self.dataset.clone(), self.view.clone()) else {
             return;
         };
+        if self.exporting.is_some() {
+            window.push_notification(
+                Notification::info("Wait for the export to finish, or cancel it first."),
+                cx,
+            );
+            return;
+        }
         let format: ExportFormat = action.0.into();
         let stem = self
             .path
@@ -1651,19 +1747,55 @@ impl Document {
                 Some("csv" | "txt") => ExportFormat::Csv,
                 _ => format,
             };
-            let _ = this.update(cx, |this, cx| {
-                this.busy = Busy::Exporting;
+            // The ticket is taken here, on the UI thread, so a Cancel
+            // clicked before the worker starts still stops it.
+            let Ok((ticket, generation)) = this.update(cx, |this, cx| {
+                this.export_generation += 1;
+                this.exporting = Some(Exporting {
+                    dataset: dataset.clone(),
+                    progress: 0.0,
+                    generation: this.export_generation,
+                });
                 cx.notify();
-            });
+                (dataset.export_ticket(), this.export_generation)
+            }) else {
+                return;
+            };
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<f32>();
+            let progress = this.clone();
+            cx.spawn(async move |cx| {
+                while let Some(p) = rx.next().await {
+                    let _ = progress.update(cx, |this, cx| {
+                        if let Some(export) = &mut this.exporting
+                            && export.generation == generation
+                        {
+                            export.progress = p;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
             let rows = frame.rows.unwrap_or(0);
             let exported = cx
                 .background_spawn({
                     let path = path.clone();
-                    async move { dataset.export(&frame, &path, format) }
+                    async move {
+                        dataset.export_with(ticket, &frame, &path, format, &move |p| {
+                            let _ = tx.unbounded_send(p);
+                        })
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = Busy::Idle;
+                if this
+                    .exporting
+                    .as_ref()
+                    .is_some_and(|export| export.generation == generation)
+                {
+                    this.exporting = None;
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1680,6 +1812,7 @@ impl Document {
                             cx,
                         );
                     }
+                    Err(err) if err.is::<Cancelled>() => {}
                     Err(err) => window.push_notification(
                         Notification::error(format!("Export failed: {err:#}")),
                         cx,
@@ -1689,6 +1822,14 @@ impl Document {
             });
         })
         .detach();
+    }
+
+    /// Stops the running export; it leaves no file behind.
+    fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(export) = self.exporting.take() {
+            export.dataset.cancel_export();
+        }
+        cx.notify();
     }
 
     fn notify_error(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1802,6 +1943,7 @@ impl Document {
                             .dropdown_menu(move |menu, _, _| {
                                 menu.action_context(focus.clone())
                                     .menu("CSV…", Box::new(ExportAs(ExportKind::Csv)))
+                                    .menu("TSV…", Box::new(ExportAs(ExportKind::Tsv)))
                                     .menu("Parquet…", Box::new(ExportAs(ExportKind::Parquet)))
                                     .menu("JSON Lines…", Box::new(ExportAs(ExportKind::Json)))
                             }),
@@ -1809,27 +1951,69 @@ impl Document {
             )
     }
 
-    fn render_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// A strip under the toolbar saying `text`.
+    fn notice_bar(text: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
         let palette = theme::palette(cx);
+        h_flex()
+            .px(px(12.))
+            .py(px(5.))
+            .gap(px(8.))
+            .items_center()
+            .bg(palette.warning.opacity(0.1))
+            .border_b_1()
+            .border_color(palette.warning.opacity(0.25))
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .child(
+                Icon::empty()
+                    .path("icons/info.svg")
+                    .size(px(13.))
+                    .text_color(palette.warning),
+            )
+            .child(text.into())
+    }
+
+    /// What the dataset has to say about how the file was read.
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         let text = self.notice.clone()?;
+        Some(Self::notice_bar(text, cx))
+    }
+
+    /// "This file changed on disk", with Reload and a dismiss button.
+    fn render_changed(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.changed_on_disk?;
+        let palette = theme::palette(cx);
         Some(
-            h_flex()
-                .px(px(12.))
-                .py(px(5.))
-                .gap(px(8.))
-                .items_center()
-                .bg(palette.warning.opacity(0.1))
-                .border_b_1()
-                .border_color(palette.warning.opacity(0.25))
-                .text_xs()
-                .text_color(cx.theme().foreground)
+            Self::notice_bar("This file changed on disk", cx)
                 .child(
-                    Icon::empty()
-                        .path("icons/info.svg")
-                        .size(px(13.))
-                        .text_color(palette.warning),
+                    div()
+                        .id("reload-changed")
+                        .text_color(cx.theme().link)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(cx.theme().link_hover))
+                        .child("Reload")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reload(&Reload, window, cx)),
+                        ),
                 )
-                .child(SharedString::from(text)),
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("dismiss-changed")
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(palette.warning.opacity(0.2))
+                                .text_color(cx.theme().foreground)
+                        })
+                        .child(Icon::empty().path("icons/x.svg").size(px(10.)))
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_change(cx))),
+                ),
         )
     }
 
@@ -2294,49 +2478,13 @@ impl Document {
 
         let load: Option<AnyElement> = match self.load {
             Load::Done => None,
-            Load::Loading(progress) => Some(
-                h_flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(palette.chart_track)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(progress.clamp(0.02, 1.0)))
-                                    .rounded_full()
-                                    .bg(palette.accent),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular())
-                            .text_color(muted)
-                            .w(px(84.))
-                            .child(SharedString::from(format!(
-                                "Loading {}",
-                                percent(progress as f64)
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .id("cancel-load")
-                            .text_xs()
-                            .text_color(cx.theme().link)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(cx.theme().link_hover))
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_load(&CancelLoad, window, cx)
-                            })),
-                    )
-                    .into_any_element(),
-            ),
+            Load::Loading(progress) => Some(self.progress_bar(
+                "cancel-load",
+                format!("Loading {}", percent(progress as f64)),
+                progress,
+                |this, window, cx| this.cancel_load(&CancelLoad, window, cx),
+                cx,
+            )),
             Load::Cancelled => Some(
                 h_flex()
                     .gap(px(8.))
@@ -2358,6 +2506,16 @@ impl Document {
                     .into_any_element(),
             ),
         };
+
+        let export = self.exporting.as_ref().map(|export| {
+            self.progress_bar(
+                "cancel-export",
+                format!("Exporting {}", percent(export.progress as f64)),
+                export.progress,
+                |this, _, cx| this.cancel_export(cx),
+                cx,
+            )
+        });
 
         let busy = (self.busy != Busy::Idle).then(|| {
             h_flex()
@@ -2413,11 +2571,62 @@ impl Document {
                 }
             })
             .children(load)
+            .children(export)
             .child(div().flex_1())
             .children(busy)
             .when_some(selection, |this, text| {
                 this.child(div().whitespace_nowrap().child(SharedString::from(text)))
             })
+    }
+
+    /// A progress bar, its `label` and a Cancel link that calls `cancel`,
+    /// for the status bar.
+    fn progress_bar(
+        &self,
+        id: &'static str,
+        label: String,
+        progress: f32,
+        cancel: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme::palette(cx);
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .w(px(120.))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(palette.chart_track)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress.clamp(0.02, 1.0)))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_features(tabular())
+                    .text_color(cx.theme().muted_foreground)
+                    .min_w(px(84.))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .text_xs()
+                    .text_color(cx.theme().link)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(cx.theme().link_hover))
+                    .child("Cancel")
+                    .on_click(cx.listener(move |this, _, window, cx| cancel(this, window, cx))),
+            )
+            .into_any_element()
     }
 
     fn render_failed(&self, message: &str, cx: &mut Context<Self>) -> Div {
@@ -2521,6 +2730,9 @@ impl Document {
         }
         if matches!(self.load, Load::Loading(_)) {
             return Some("loading the whole file");
+        }
+        if self.exporting.is_some() {
+            return Some("exporting");
         }
         if self.busy != Busy::Idle {
             return Some(self.busy.label());
@@ -2687,6 +2899,9 @@ impl Drop for Document {
             dataset.cancel_profile();
             dataset.cancel_distribution();
         }
+        if let Some(export) = &self.exporting {
+            export.dataset.cancel_export();
+        }
     }
 }
 
@@ -2788,6 +3003,7 @@ impl Render for Document {
             .on_action(cx.listener(Self::go_to_row))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::adjust_import))
+            .on_action(cx.listener(Self::reload))
             .on_action(
                 cx.listener(|this, action: &ShowFileData, _, cx| this.show_file_data(action, cx)),
             )
@@ -2795,6 +3011,7 @@ impl Render for Document {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(window, cx))
+            .children(self.render_changed(cx))
             .children(self.render_notice(cx))
             .children(self.render_parts(cx))
             .children(self.render_import_strip(cx))
@@ -2815,8 +3032,27 @@ mod tests {
     };
 
     use super::{
-        Choices, ProfileKey, Reading, SqlMark, describe_filter, sql_moves_epoch, strip_text,
+        Choices, ProfileKey, Reading, SqlMark, Stamp, describe_filter, sql_moves_epoch, strip_text,
     };
+
+    #[test]
+    fn a_change_on_disk_is_a_new_time_or_size() {
+        let at = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let seen = Stamp {
+            modified: at(100),
+            len: 10,
+        };
+        assert_eq!(seen.changed(Some(seen)), None);
+        let touched = Stamp {
+            modified: at(200),
+            ..seen
+        };
+        assert_eq!(seen.changed(Some(touched)), Some(touched));
+        let grown = Stamp { len: 11, ..seen };
+        assert_eq!(seen.changed(Some(grown)), Some(grown));
+        // Nothing to reload once the file is gone.
+        assert_eq!(seen.changed(None), None);
+    }
 
     #[test]
     fn a_profile_is_kept_across_sorts_only() {

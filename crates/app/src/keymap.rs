@@ -12,7 +12,9 @@ use std::rc::Rc;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::*;
 
-use crate::document::{ClearFilters, Export, Find, GoToRow, ToggleChart, ToggleSql, ToggleStats};
+use crate::document::{
+    ClearFilters, Export, Find, GoToRow, Reload, ToggleChart, ToggleSql, ToggleStats,
+};
 use crate::settings::{OpenSettings, ResetZoom, SettingsStore, ZoomIn, ZoomOut};
 use crate::sql::{CancelQuery, RunQuery};
 use crate::{CloseWindow, Minimize, NewWindow, Open, Quit};
@@ -57,6 +59,14 @@ pub const COMMANDS: &[Command] = &[
         defaults: &["secondary-w"],
         context: None,
         action: || Box::new(CloseWindow),
+    },
+    Command {
+        id: "reload",
+        name: "Reload",
+        group: "File",
+        defaults: &["secondary-r"],
+        context: Some(crate::document::CONTEXT),
+        action: || Box::new(Reload),
     },
     Command {
         id: "export",

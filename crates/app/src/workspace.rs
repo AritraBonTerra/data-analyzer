@@ -31,9 +31,13 @@ impl Workspace {
         });
         // The menus show the active window's document (its panels, whether
         // its import can be adjusted), so they follow the active window.
-        let activation = cx.observe_window_activation(window, |_, window, cx| {
+        // Coming back to a window also checks whether its file changed.
+        let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 crate::window_activated(window.window_handle().window_id(), cx);
+                if let Some(doc) = this.document() {
+                    doc.update(cx, |doc, cx| doc.check_disk(cx));
+                }
             }
         });
         let mut this = Self {

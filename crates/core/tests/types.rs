@@ -396,7 +396,9 @@ fn exported_times_are_utc() {
     let written = write_parquet("to_timestamp(1700000000 + i * 86400)");
     let (dataset, frame) = open(&written);
     let out = temp_path(".parquet");
-    dataset.export(&frame, &out, ExportFormat::Parquet).unwrap();
+    dataset
+        .export(&frame, &out, ExportFormat::Parquet, &|_| {})
+        .unwrap();
     let conn = duckdb::Connection::open_in_memory().unwrap();
     let (ty, first): (String, String) = conn
         .query_row(

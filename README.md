@@ -18,7 +18,8 @@ A free, native app for macOS and Linux for opening and exploring data files: CSV
 - **SQL** (⌘E): the file is the table `data`, and results open in the same grid.
 - **Chart panel** (⇧⌘C): bar, line, scatter or histogram of what the grid shows, picked from dropdowns, with click-to-filter.
 - On Linux every shortcut uses Ctrl where macOS uses ⌘ (Ctrl+F, Ctrl+I, Ctrl+E, Ctrl+Shift+C…), and the menus are in each window's title bar.
-- **Export** the current view to CSV, Parquet or JSON Lines.
+- **Export** the current view to CSV, TSV, Parquet or JSON Lines, with progress and a cancel button. A cancelled or failed export leaves no half-written file.
+- **Reload** (⌘R) reads the file again, keeping how it was imported. When a file changes on disk, coming back to its window offers to reload it.
 - **Values read as written.** Text columns of `$1,234.00`, `12.6%`, `1.424,50`, mixed date spellings or Yes/No load as numbers, dates and booleans, shown the way the file wrote them; a column with one value that doesn't fit stays text. Times with a time zone show in UTC, and export that way, without the zone. Files in Windows-1252 or UTF-16 open too.
 - **Finds the table.** Titles, notes and totals rows around a table are set aside and kept under File notes; multi-row headers are joined; two tables in one file or sheet become two tabs. One line under the toolbar says what was done, and *Adjust import* corrects a wrong guess.
 - **Nested data.** A JSON file that wraps its records opens as rows, and nested objects in JSON and Parquet open into columns like `customer.address.city`.
