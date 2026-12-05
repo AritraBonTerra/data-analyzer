@@ -104,6 +104,17 @@ impl GridDelegate {
         self.order.get(col_ix.checked_sub(1)?).copied()
     }
 
+    /// The frame's columns in the order shown, pinned first: table column
+    /// `ix + 1` shows frame column `display_columns()[ix]`.
+    pub fn display_columns(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// The table column showing frame column `col`; undoes [`GridDelegate::data_col`].
+    pub fn table_col(&self, col: usize) -> Option<usize> {
+        Some(self.order.iter().position(|&c| c == col)? + 1)
+    }
+
     /// The column widths as the table draws them now, at actual size, in
     /// the frame's column order. `zoom` is the zoom they're drawn at.
     pub fn drawn_widths(table: &TableState<Self>, zoom: f32) -> Vec<f32> {

@@ -425,6 +425,19 @@ fn one_of_and_facets() {
     };
     assert_eq!(ds.apply(&base, &picked).unwrap().rows, Some(3));
 
+    // Picks match numbers as `=` does: `= 10`, then `20.0` picked, keeps both.
+    let decimals = s.open(&s.write("x.csv", "x\n10.0\n20.0\n30.5\n"));
+    let decimals_base = decimals.materialize(&|_| {}).unwrap();
+    assert_eq!(decimals_base.columns[0].sql_type, "DOUBLE");
+    let both = ViewSpec {
+        filters: vec![filter(
+            "x",
+            FilterOp::OneOf(vec!["10".into(), "20.0".into()]),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(decimals.apply(&decimals_base, &both).unwrap().rows, Some(2));
+
     // Two filters on one column both hold.
     let range = ViewSpec {
         filters: vec![
@@ -453,6 +466,14 @@ fn one_of_and_facets() {
         }
         other => panic!("{other:?}"),
     }
+    // The column menu reads the same facet for its quick picks.
+    assert_eq!(
+        ds.top_values(&facet, &facet.columns[1], 3).unwrap(),
+        Distribution::Categories {
+            values: vec![(Some("fizz".into()), 34)],
+            other: 0,
+        }
+    );
 }
 
 #[test]

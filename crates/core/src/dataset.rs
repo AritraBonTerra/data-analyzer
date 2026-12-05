@@ -259,6 +259,9 @@ pub struct Dataset {
     pub(crate) summary_interrupt: Slot,
     pub(crate) sketch_interrupt: Slot,
     pub(crate) distribution_interrupt: Slot,
+    /// The running [`Dataset::top_values`]: apart from the stats panel's,
+    /// so the column menu never interrupts it.
+    pub(crate) top_values_interrupt: Slot,
     export_interrupt: Slot,
     /// The most recently issued [`QueryTicket`]; older tickets are stale.
     latest_query: AtomicU64,
@@ -343,6 +346,7 @@ impl Dataset {
             summary_interrupt: Mutex::new(None),
             sketch_interrupt: Mutex::new(None),
             distribution_interrupt: Mutex::new(None),
+            top_values_interrupt: Mutex::new(None),
             export_interrupt: Mutex::new(None),
             latest_query: AtomicU64::new(0),
             latest_profile: AtomicU64::new(0),
@@ -1222,10 +1226,14 @@ impl Dataset {
         DistributionTicket(self.latest_distribution.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
-    /// Stops a running [`Dataset::distribution_with`] and voids tickets
-    /// whose workers haven't started yet; they return [`Cancelled`].
+    /// Stops a running [`Dataset::distribution_with`] or
+    /// [`Dataset::top_values`] and voids tickets whose workers haven't
+    /// started yet; they return [`Cancelled`].
     pub fn cancel_distribution(&self) {
-        cancel(&self.latest_distribution, &[&self.distribution_interrupt]);
+        cancel(
+            &self.latest_distribution,
+            &[&self.distribution_interrupt, &self.top_values_interrupt],
+        );
     }
 
     /// Writes every row of `frame` to `path`, calling `progress` with

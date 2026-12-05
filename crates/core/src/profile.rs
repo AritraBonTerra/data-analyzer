@@ -146,6 +146,17 @@ impl Dataset {
         latest.finish(distribution)
     }
 
+    /// A column's distribution with its `top` values, for the column
+    /// menu's quick picks, as the newest such request. Exact, like
+    /// [`Dataset::distribution`], with a slot of its own so it never
+    /// interrupts the stats panel's.
+    pub fn top_values(&self, frame: &Frame, column: &Column, top: usize) -> Result<Distribution> {
+        let conn = self.connection()?;
+        let latest = Latest::start(&self.top_values_interrupt, &conn);
+        let distribution = distribution(&conn, &latest, &frame.relation, column, 24, top);
+        latest.finish(distribution)
+    }
+
     /// Small distributions for every column, computed on a sample, for
     /// column headers, as the newest profile request.
     pub fn sketches(&self, frame: &Frame) -> Result<Vec<Distribution>> {

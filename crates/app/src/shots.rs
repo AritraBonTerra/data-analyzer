@@ -32,7 +32,7 @@ use gpui_kit::{
     Keystroke, Window, WindowBounds, WindowOptions, point, px, size,
 };
 
-use da_core::{Aggregate, ChartKind, ChartSpec, Filter, FilterOp, ReadAs};
+use da_core::{Aggregate, ChartKind, ChartSpec, ColumnKind, Filter, FilterOp, ReadAs};
 
 use crate::document::{AdjustImport, Document, ToggleChart, ToggleStats};
 use crate::filter::FilterChange;
@@ -53,6 +53,7 @@ fn pin_and_filter(doc: &mut Document, _: &mut Window, cx: &mut Context<Document>
         doc.filter_by(
             FilterChange::Pick {
                 column: "region".into(),
+                kind: ColumnKind::Text,
                 value: Some(region.into()),
             },
             cx,

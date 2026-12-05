@@ -165,11 +165,12 @@ fn condition(column: &Column, op: &FilterOp) -> String {
         FilterOp::LessThan(v) => format!("{col} < {}", typed(v)),
         FilterOp::Between(a, b) => format!("{col} BETWEEN {} AND {}", typed(a), typed(b)),
         FilterOp::OneOf(values) if values.is_empty() => "false".into(),
+        // Matches as `=` does, so `10` and a picked `10.0` are one number.
         FilterOp::OneOf(values) => format!(
-            "CAST({col} AS VARCHAR) IN ({})",
+            "{col} IN ({})",
             values
                 .iter()
-                .map(|v| quote_str(v))
+                .map(|v| typed(v))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -210,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn one_of_matches_values_as_text() {
+    fn one_of_matches_values_as_equals_does() {
         let columns = vec![Column::new("n", "DOUBLE"), Column::new("s", "VARCHAR")];
         let spec = |column: &str, values: &[&str]| ViewSpec {
             filters: vec![Filter {
@@ -221,11 +222,11 @@ mod tests {
         };
         assert_eq!(
             spec("s", &["a", "it's"]).clauses(&columns),
-            r#" WHERE CAST("s" AS VARCHAR) IN ('a', 'it''s')"#
+            r#" WHERE "s" IN ('a', 'it''s')"#
         );
         assert_eq!(
-            spec("n", &["1.5"]).clauses(&columns),
-            r#" WHERE CAST("n" AS VARCHAR) IN ('1.5')"#
+            spec("n", &["10", "20.0"]).clauses(&columns),
+            r#" WHERE "n" IN (TRY_CAST('10' AS DOUBLE), TRY_CAST('20.0' AS DOUBLE))"#
         );
         // Nothing picked lets nothing through.
         assert_eq!(spec("s", &[]).clauses(&columns), " WHERE false");

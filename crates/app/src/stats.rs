@@ -8,7 +8,7 @@ use da_core::{
     Frame, tidy_number,
 };
 
-use crate::filter::FilterChange;
+use crate::filter::{FilterChange, same_pick};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -358,7 +358,10 @@ impl StatsPanel {
                 let share = count as f32 / max;
                 let column = column.clone();
                 let clickable = pick.is_some();
-                let checked = pick.as_ref().is_some_and(|v| self.picked.contains(v));
+                let checked = pick.as_ref().is_some_and(|v| {
+                    let kind = column.as_ref().map_or(ColumnKind::Text, |c| c.kind);
+                    self.picked.iter().any(|p| same_pick(kind, p, v))
+                });
                 v_flex()
                     .id(("cat", ix))
                     .w_full()
@@ -374,6 +377,7 @@ impl StatsPanel {
                                 if let (Some(column), Some(value)) = (&column, &pick) {
                                     cx.emit(StatsEvent::Filter(FilterChange::Pick {
                                         column: column.name.clone(),
+                                        kind: column.kind,
                                         value: value.clone(),
                                     }));
                                 }

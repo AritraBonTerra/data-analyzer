@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use da_core::{Column, ColumnKind, Dataset, Distribution, Filter, FilterOp, Fit, ReadAs};
+use da_core::{Column, ColumnKind, Dataset, Distribution, Filter, FilterOp, Fit, Frame, ReadAs};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, ThemeStyled, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -36,8 +36,12 @@ pub enum FilterChange {
     /// Ticks or unticks a value (`None` is null) in the column's "is one
     /// of" filter. Null can't join a list, so ticking it replaces the
     /// list with "is empty", and ticking a value replaces "is empty".
+    /// The column's `=`, "is one of" and "is empty" filters become one,
+    /// in the first one's place; its other filters stay as they are.
     Pick {
         column: String,
+        /// The column's kind, so values match as the SQL matches them.
+        kind: ColumnKind,
         value: Option<String>,
     },
 }
@@ -54,21 +58,30 @@ impl FilterChange {
                     None => filters.push(filter),
                 }
             }
-            Self::Pick { column, value } => {
-                let slot = filters
-                    .iter()
-                    .position(|f| f.column == column && is_pick(&f.op));
-                let current = slot.map(|ix| &filters[ix].op);
-                let op = match (value, current) {
-                    (None, Some(FilterOp::IsNull)) => None,
-                    (None, _) => Some(FilterOp::IsNull),
-                    (Some(value), current) => {
-                        let mut values = match current {
-                            Some(FilterOp::Equals(v)) => vec![v.clone()],
-                            Some(FilterOp::OneOf(values)) => values.clone(),
-                            _ => Vec::new(),
-                        };
-                        match values.iter().position(|v| *v == value) {
+            Self::Pick {
+                column,
+                kind,
+                value,
+            } => {
+                let picks = |f: &Filter| f.column == column && is_pick(&f.op);
+                let at = filters.iter().position(picks);
+                let mut null = false;
+                let mut values: Vec<String> = Vec::new();
+                for v in picked(filters, &column) {
+                    match v {
+                        None => null = true,
+                        Some(v) if !values.iter().any(|w| same_value(kind, w, &v)) => {
+                            values.push(v)
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let op = match value {
+                    // Unticking null keeps any values.
+                    None if null => (!values.is_empty()).then_some(FilterOp::OneOf(values)),
+                    None => Some(FilterOp::IsNull),
+                    Some(value) => {
+                        match values.iter().position(|v| same_value(kind, v, &value)) {
                             Some(ix) => {
                                 values.remove(ix);
                             }
@@ -77,13 +90,10 @@ impl FilterChange {
                         (!values.is_empty()).then_some(FilterOp::OneOf(values))
                     }
                 };
-                match (slot, op) {
-                    (Some(ix), Some(op)) => filters[ix].op = op,
-                    (Some(ix), None) => {
-                        filters.remove(ix);
-                    }
-                    (None, Some(op)) => filters.push(Filter { column, op }),
-                    (None, None) => {}
+                filters.retain(|f| !picks(f));
+                if let Some(op) = op {
+                    let at = at.unwrap_or(filters.len());
+                    filters.insert(at, Filter { column, op });
                 }
             }
         }
@@ -104,20 +114,38 @@ fn is_pick(op: &FilterOp) -> bool {
     )
 }
 
-/// The values picked on `column`, as quick picks and Stats categories tick
-/// them: what its `=`, "is one of" or "is empty" filter lets through.
-pub fn picked(filters: &[Filter], column: &str) -> Vec<Option<String>> {
-    let Some(filter) = filters
-        .iter()
-        .find(|f| f.column == column && is_pick(&f.op))
-    else {
-        return Vec::new();
-    };
-    match &filter.op {
-        FilterOp::Equals(v) => vec![Some(v.clone())],
-        FilterOp::OneOf(values) => values.iter().cloned().map(Some).collect(),
-        _ => vec![None],
+/// Whether two values of a column of `kind` are the same as `=` sees
+/// them: numbers by value (`10` is `10.0`), everything else by text.
+fn same_value(kind: ColumnKind, a: &str, b: &str) -> bool {
+    a == b
+        || (kind == ColumnKind::Number
+            && matches!(
+                (a.trim().parse::<f64>(), b.trim().parse::<f64>()),
+                (Ok(a), Ok(b)) if a == b
+            ))
+}
+
+/// Whether two picks (`None` is null) are the same; see [`same_value`].
+pub fn same_pick(kind: ColumnKind, a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_value(kind, a, b),
+        (a, b) => a.is_none() && b.is_none(),
     }
+}
+
+/// The values picked on `column`, as quick picks and Stats categories tick
+/// them: what its `=`, "is one of" and "is empty" filters let through.
+pub fn picked(filters: &[Filter], column: &str) -> Vec<Option<String>> {
+    let mut picked = Vec::new();
+    for filter in filters.iter().filter(|f| f.column == column) {
+        match &filter.op {
+            FilterOp::Equals(v) => picked.push(Some(v.clone())),
+            FilterOp::OneOf(values) => picked.extend(values.iter().cloned().map(Some)),
+            FilterOp::IsNull => picked.push(None),
+            _ => {}
+        }
+    }
+    picked
 }
 
 /// `filters` without the column's picks, so a list of values to pick
@@ -163,6 +191,10 @@ pub struct MenuFor {
     pub pinned: bool,
     /// The column's header sketch, for quick picks.
     pub sketch: Option<Distribution>,
+    /// While the column has picks, the rows the other filters and the
+    /// search let through: quick picks come from there instead of the
+    /// sketch, so values can be added, not just unticked.
+    pub facet: Option<(Arc<Dataset>, Frame)>,
     /// The open file and how the column is read now, when the menu may
     /// change that. `None` for SQL results and Parquet files.
     pub read_as: Option<(Arc<Dataset>, ReadAs)>,
@@ -333,6 +365,8 @@ pub struct FilterEditor {
     picked: Option<(ReadAs, Counted)>,
     /// Bumped per pick; a count arriving for an older pick is dropped.
     generation: u64,
+    /// Reads the quick picks from a facet; replaced, and so dropped, on reopening.
+    quick_read: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -359,6 +393,7 @@ impl FilterEditor {
             read_as: None,
             picked: None,
             generation: 0,
+            quick_read: Task::ready(()),
             _subscriptions: subscriptions,
         }
     }
@@ -378,6 +413,7 @@ impl FilterEditor {
             filters,
             pinned,
             sketch,
+            facet,
             read_as,
         } = menu;
         let ops = Op::for_kind(column.kind);
@@ -394,12 +430,24 @@ impl FilterEditor {
             let text = text.clone();
             input.update(cx, |s, cx| s.set_value(text, window, cx));
         }
-        (self.quick, self.quick_total) = match sketch {
-            Some(Distribution::Categories { values, other }) => {
-                let total = values.iter().map(|(_, n)| n).sum::<u64>() + other;
-                (values, total)
+        // Picked values show without counts until the facet's arrive.
+        self.set_quick(sketch.filter(|_| facet.is_none()));
+        self.quick_read = match facet {
+            Some((dataset, frame)) => {
+                let column = column.clone();
+                cx.spawn(async move |this, cx| {
+                    let top = cx
+                        .background_spawn(async move { dataset.top_values(&frame, &column, 3) })
+                        .await;
+                    if let Ok(top) = top {
+                        let _ = this.update(cx, |this, cx| {
+                            this.set_quick(Some(top));
+                            cx.notify();
+                        });
+                    }
+                })
             }
-            _ => (Vec::new(), 0),
+            None => Task::ready(()),
         };
         self.column = Some(column);
         self.col_ix = col_ix;
@@ -411,6 +459,17 @@ impl FilterEditor {
             value.update(cx, |s, cx| s.focus(window, cx));
         });
         cx.notify();
+    }
+
+    /// Takes the quick picks from a distribution's top values.
+    fn set_quick(&mut self, distribution: Option<Distribution>) {
+        (self.quick, self.quick_total) = match distribution {
+            Some(Distribution::Categories { values, other }) => {
+                let total = values.iter().map(|(_, n)| n).sum::<u64>() + other;
+                (values, total)
+            }
+            _ => (Vec::new(), 0),
+        };
     }
 
     /// The filter value a field's text stands for: the existing value while
@@ -449,6 +508,7 @@ impl FilterEditor {
         };
         let change = FilterChange::Pick {
             column: column.name.clone(),
+            kind: column.kind,
             value,
         };
         change.clone().apply_to(&mut self.filters);
@@ -674,7 +734,7 @@ impl Focusable for FilterEditor {
 }
 
 impl Render for FilterEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(column) = self.column.clone() else {
             return div().into_any_element();
         };
@@ -696,7 +756,10 @@ impl Render for FilterEditor {
             .map(|(value, count)| (value.clone(), Some(*count)))
             .collect();
         for value in &picked {
-            if !entries.iter().any(|(v, _)| v == value) {
+            if !entries
+                .iter()
+                .any(|(v, _)| same_pick(column.kind, v, value))
+            {
                 entries.push((value.clone(), None));
             }
         }
@@ -705,7 +768,7 @@ impl Render for FilterEditor {
             .enumerate()
             .map(|(ix, (value, count))| {
                 let share = count.map(|n| percent(n as f64 / quick_total));
-                let checked = picked.contains(&value);
+                let checked = picked.iter().any(|p| same_pick(column.kind, p, &value));
                 let text: SharedString = match &value {
                     Some(v) if v.is_empty() => "(empty text)".into(),
                     Some(v) => formatted(column.format, v)
@@ -768,6 +831,10 @@ impl Render for FilterEditor {
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(FilterEvent::Dismiss)))
             .occlude()
             .w(px(272.))
+            // Fits the window, less the margin it's snapped to (see
+            // `Document::render_header_menu`), and scrolls when taller.
+            .max_h(window.viewport_size().height - px(16.))
+            .overflow_y_scroll()
             .p(px(6.))
             .popover_style(cx)
             .text_color(cx.theme().popover_foreground)
@@ -927,7 +994,7 @@ impl Render for FilterEditor {
 
 #[cfg(test)]
 mod tests {
-    use da_core::{Column, Filter, FilterOp, Fit};
+    use da_core::{Column, ColumnKind, Filter, FilterOp, Fit};
 
     use super::{FilterChange, Op, fit_line, picked, without_picks};
 
@@ -942,9 +1009,15 @@ mod tests {
         FilterChange::Set(filter(column, op)).apply_to(filters);
     }
 
+    /// Picks `value` on a text column.
     fn pick(filters: &mut Vec<Filter>, column: &str, value: Option<&str>) {
+        pick_in(filters, ColumnKind::Text, column, value);
+    }
+
+    fn pick_in(filters: &mut Vec<Filter>, kind: ColumnKind, column: &str, value: Option<&str>) {
         FilterChange::Pick {
             column: column.into(),
+            kind,
             value: value.map(str::to_string),
         }
         .apply_to(filters);
@@ -1024,6 +1097,52 @@ mod tests {
         let mut filters = vec![filter("s", FilterOp::Equals("a".into()))];
         pick(&mut filters, "s", Some("a"));
         assert!(filters.is_empty());
+    }
+
+    #[test]
+    fn numbers_pick_by_value() {
+        let number = |filters: &mut Vec<Filter>, value| {
+            pick_in(filters, ColumnKind::Number, "n", Some(value))
+        };
+        // `= 10`, then `20.0` picked, keeps both.
+        let mut filters = vec![filter("n", FilterOp::Equals("10".into()))];
+        number(&mut filters, "20.0");
+        assert_eq!(filters, [filter("n", one_of(&["10", "20.0"]))]);
+        // `10.0` unticks `= 10`.
+        let mut filters = vec![filter("n", FilterOp::Equals("10".into()))];
+        number(&mut filters, "10.0");
+        assert!(filters.is_empty());
+        // Text stays text: `10.0` isn't `10`.
+        let mut filters = vec![filter("s", FilterOp::Equals("10".into()))];
+        pick(&mut filters, "s", Some("10.0"));
+        assert_eq!(filters, [filter("s", one_of(&["10", "10.0"]))]);
+    }
+
+    #[test]
+    fn picks_merge_into_one_filter_in_place() {
+        let mut filters = Vec::new();
+        set(&mut filters, "s", FilterOp::Contains("a".into()));
+        set(&mut filters, "s", FilterOp::Equals("East".into()));
+        set(&mut filters, "n", FilterOp::GreaterThan("1".into()));
+        set(&mut filters, "s", FilterOp::IsNull);
+        assert_eq!(picked(&filters, "s"), [Some("East".into()), None]);
+        // `= East` and "is empty" become one list with West, where `= East` was.
+        pick(&mut filters, "s", Some("West"));
+        assert_eq!(
+            filters,
+            [
+                filter("s", FilterOp::Contains("a".into())),
+                filter("s", one_of(&["East", "West"])),
+                filter("n", FilterOp::GreaterThan("1".into())),
+            ]
+        );
+        // Unticking null beside a value keeps the value.
+        let mut filters = vec![
+            filter("s", FilterOp::Equals("East".into())),
+            filter("s", FilterOp::IsNull),
+        ];
+        pick(&mut filters, "s", None);
+        assert_eq!(filters, [filter("s", one_of(&["East"]))]);
     }
 
     /// Lists of numbers and times keep the range filters, which DuckDB
