@@ -1,5 +1,5 @@
-//! Data Analyzer: a native viewer for CSV, TSV, Excel, Parquet and JSON, for
-//! macOS and Linux.
+//! Data Analyzer: a native viewer for CSV, TSV, Excel, Parquet, JSON and DuckDB,
+//! for macOS and Linux.
 //!
 //! This file wires the app together: actions and shortcuts, the menus (the
 //! system menu bar on macOS, one in each window's title bar on Linux),
@@ -25,6 +25,7 @@ mod document;
 mod filter;
 mod format;
 mod grid;
+mod history;
 mod import;
 mod keymap;
 mod pages;
@@ -51,8 +52,8 @@ use gpui_kit::*;
 use serde::Deserialize;
 
 use crate::document::{
-    AdjustImport, ClearFilters, Export, ExportAs, ExportKind, Find, ShowFileData, ToggleChart,
-    ToggleSql, ToggleStats,
+    AdjustImport, ClearFilters, Export, ExportAs, ExportKind, Find, Reload, ShowFileData,
+    ToggleChart, ToggleSql, ToggleStats,
 };
 use crate::recent::RecentStore;
 use crate::settings::{OpenSettings, ResetZoom, ZoomIn, ZoomOut};
@@ -62,6 +63,8 @@ actions!(
     data_analyzer,
     [
         Open,
+        /// Opens a folder of Parquet files as one table.
+        OpenFolder,
         NewWindow,
         CloseWindow,
         Quit,
@@ -148,6 +151,9 @@ fn main() {
         cx.set_global(Windows::default());
         cx.set_global(MenuBars::default());
         cx.set_global(RecentStore::load(platform::data_dir().join("recent.json")));
+        cx.set_global(history::HistoryStore::load(
+            platform::data_dir().join("sql_history.json"),
+        ));
         #[cfg(target_os = "linux")]
         cx.background_spawn(async { platform::refresh_desktop_entry() })
             .detach();
@@ -161,7 +167,8 @@ fn main() {
         .detach();
 
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &Open, cx| open_dialog(cx));
+        cx.on_action(|_: &Open, cx| open_dialog(false, cx));
+        cx.on_action(|_: &OpenFolder, cx| open_dialog(true, cx));
         cx.on_action(|_: &NewWindow, cx| new_window(None, cx));
         cx.on_action(|action: &OpenRecent, cx| open_path(action.0.clone(), cx));
         cx.on_action(|_: &ClearRecent, cx| {
@@ -174,7 +181,7 @@ fn main() {
                     window.push_notification(
                         gpui_kit::component::notification::Notification::info(
                             format!(
-                                "Data Analyzer {} · a fast viewer for CSV, Excel, Parquet and JSON files.",
+                                "Data Analyzer {} · a fast viewer for CSV, Excel, Parquet, JSON and DuckDB files.",
                                 update::VERSION
                             ),
                         ),
@@ -330,11 +337,13 @@ fn new_window(path: Option<PathBuf>, cx: &mut App) {
     }
 }
 
-/// The native open panel; every chosen file gets its own window.
-fn open_dialog(cx: &mut App) {
+/// The native open panel, for files or, with `folders`, for folders of
+/// Parquet files (Linux portals can't offer both at once). Every chosen
+/// path gets its own window.
+fn open_dialog(folders: bool, cx: &mut App) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
+        files: !folders,
+        directories: folders,
         multiple: true,
         prompt: Some("Open".into()),
     });
@@ -424,16 +433,19 @@ fn rebuild_menus(cx: &mut App) {
 
     let mut file = Menu::new("File").items([
         MenuItem::action("Open…", Open),
+        MenuItem::action("Open Folder…", OpenFolder),
         MenuItem::submenu(recent_menu),
         MenuItem::action("New Window", NewWindow),
         MenuItem::separator(),
         MenuItem::action("Close Window", CloseWindow),
         MenuItem::separator(),
+        MenuItem::action("Reload", Reload),
         MenuItem::action("Adjust Import…", AdjustImport).disabled(!adjust),
         MenuItem::separator(),
         MenuItem::action("Export…", Export),
         MenuItem::submenu(Menu::new("Export As").items([
             MenuItem::action("CSV…", ExportAs(ExportKind::Csv)),
+            MenuItem::action("TSV…", ExportAs(ExportKind::Tsv)),
             MenuItem::action("Parquet…", ExportAs(ExportKind::Parquet)),
             MenuItem::action("JSON Lines…", ExportAs(ExportKind::Json)),
         ])),

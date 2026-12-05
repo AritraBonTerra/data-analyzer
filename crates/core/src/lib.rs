@@ -1,11 +1,13 @@
-//! Data engine for Data Analyzer. Opens CSV, TSV, Parquet, JSON and Excel files
-//! into DuckDB and serves pages of rows, sorted and filtered frames, column
-//! statistics, SQL queries and exports. No UI code lives here.
+//! Data engine for Data Analyzer. Opens CSV, TSV, Parquet, JSON, Excel and
+//! DuckDB files into DuckDB and serves pages of rows, sorted and filtered
+//! frames, column statistics, SQL queries and exports. No UI code lives here.
 //!
 //! Typical flow, all off the UI thread:
 //! 1. [`Dataset::open`] finds the table in the file and exposes it as the SQL
 //!    view `data`. A file can hold several tables ([`Dataset::parts`]);
-//!    [`OpenOptions`] picks one and can override how it is read.
+//!    [`OpenOptions`] picks one and can override how it is read. Reopening
+//!    an Excel file with [`Dataset::workbook`] in [`OpenOptions::workbook`]
+//!    skips parsing it again.
 //! 2. [`Dataset::frame`] + [`Dataset::fetch`] show the first rows right away.
 //! 3. [`Dataset::materialize`] loads big CSV/JSON files fully in the background.
 //! 4. [`Dataset::apply`], [`Dataset::query`], [`Dataset::summarize`] and
@@ -45,6 +47,14 @@
 //! one column per field, named with dots (`customer.address.city`); lists
 //! stay in one cell, which shows how many items it holds. The summary says
 //! what was done.
+//!
+//! DuckDB files: a `.duckdb` file is attached read-only as the database
+//! `src`, and each table and view is a part. Like Parquet, its text columns
+//! stay text; structs open into columns and zoned times show in UTC.
+//!
+//! Parquet: a file, or a folder of them (any depth, `key=value` partition
+//! folders becoming columns), is queried in place as one table.
+//! [`Dataset::parquet_details`] reads what the footers say.
 
 mod chart;
 mod clean;
@@ -55,6 +65,7 @@ mod format;
 mod import;
 mod layout;
 mod nested;
+mod parquet;
 mod profile;
 mod sql;
 
@@ -64,11 +75,14 @@ pub use chart::{
 };
 pub use clean::{Conversion, Decimal, Fit, Guessed, NumberFormat, ReadAs, ValueOptions};
 pub use dataset::{
-    Cancelled, Column, ColumnKind, Dataset, ExportFormat, Frame, OpenOptions, Page, QueryTicket,
-    SqlOutcome, clean_cache, remove_own_sessions,
+    Cancelled, CellValue, Column, ColumnKind, Dataset, DistributionTicket, ExportFormat,
+    ExportTicket, Frame, OpenOptions, Page, ProfileTicket, QueryTicket, SqlOutcome,
+    TopValuesTicket, clean_cache, remove_own_sessions,
 };
 pub use encoding::Encoding;
+pub use excel::Workbook;
 pub use format::FileKind;
 pub use import::{Delimiter, ImportPlan, Note, Part, Preview, PreviewRow, RowRole, Rows};
+pub use parquet::{KeyValue, ParquetDetails};
 pub use profile::{Bin, ColumnSummary, Distribution, tidy_number};
 pub use sql::{Filter, FilterOp, SortKey, ViewSpec};

@@ -46,7 +46,8 @@ impl PageCache {
         Some(cell.as_deref())
     }
 
-    /// Whole loaded row, for copying.
+    /// Whole loaded row, if its page is loaded. For the screenshot harness.
+    #[cfg(test)]
     pub fn row(&self, row: u64) -> Option<&[Option<String>]> {
         let page = self.pages.get(&Self::page_of(row))?;
         page.rows

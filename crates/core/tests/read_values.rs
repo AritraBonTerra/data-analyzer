@@ -959,11 +959,19 @@ fn year_first_dates_are_duckdbs_as_before() {
     );
     assert_eq!(o.sql_type("slash"), "DATE");
     assert_eq!(o.cells("slash"), some(&["2025-01-02", "2025-03-24"]));
-    assert_eq!(o.sql_type("iso_z"), "TIMESTAMP WITH TIME ZONE");
-    assert_eq!(o.sql_type("offset"), "TIMESTAMP WITH TIME ZONE");
+    // Times with a zone show as UTC times.
+    assert_eq!(o.sql_type("iso_z"), "TIMESTAMP");
+    assert_eq!(o.sql_type("offset"), "TIMESTAMP");
+    assert_eq!(
+        o.cells("offset"),
+        some(&["2025-01-05 08:00:00", "2025-01-06 16:30:00"])
+    );
     assert_eq!(o.sql_type("plain"), "TIMESTAMP");
     assert_eq!(o.dataset.conversions(), []);
-    assert_eq!(o.dataset.summary(), None);
+    assert_eq!(
+        o.dataset.summary().as_deref(),
+        Some("Times with a zone are shown in UTC.")
+    );
 }
 
 #[test]

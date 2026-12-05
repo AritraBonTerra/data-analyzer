@@ -19,7 +19,7 @@ use super::{BUNDLE_ID, home};
 /// types we open by default.
 const DESKTOP_ENTRY: &str =
     include_str!("../../../../packaging/linux/dev.ari3.DataAnalyzer.desktop");
-/// MIME types shared-mime-info lacks (Parquet, JSON Lines, NDJSON).
+/// MIME types shared-mime-info lacks (Parquet, JSON Lines, NDJSON, DuckDB).
 const MIME_PACKAGE: &str = include_str!("../../../../packaging/linux/dev.ari3.DataAnalyzer.xml");
 const ICON: &str = include_str!("../../../../assets/AppIcon.svg");
 

@@ -18,4 +18,9 @@
     <sub-class-of type="text/plain"/>
     <glob pattern="*.ndjson"/>
   </mime-type>
+  <mime-type type="application/x-duckdb">
+    <comment>DuckDB database</comment>
+    <glob pattern="*.duckdb"/>
+    <glob pattern="*.ddb"/>
+  </mime-type>
 </mime-info>

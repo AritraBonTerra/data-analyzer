@@ -34,7 +34,11 @@ use gpui_kit::{
 
 use da_core::{Aggregate, ChartKind, ChartSpec, Filter, FilterOp, ReadAs};
 
-use crate::document::{AdjustImport, Document, ToggleChart, ToggleStats};
+use crate::document::{
+    AdjustImport, Dismiss, Document, Inspect, ToggleChart, ToggleSql, ToggleStats,
+};
+use crate::filter::{FilterChange, Match};
+use crate::history::HistoryStore;
 use crate::recent::RecentStore;
 use crate::settings::{self, Appearance, SettingsStore};
 use crate::settings_window::{Page, SettingsView};
@@ -42,6 +46,35 @@ use crate::workspace::Workspace;
 use crate::{Windows, document, filter, import};
 
 const MESSY: &str = "crates/core/tests/fixtures/messy";
+
+/// Pins `region` and `revenue`, picks two regions and keeps `units`
+/// between 5 and 20 with two filters.
+fn pin_and_filter(doc: &mut Document, _: &mut Window, cx: &mut Context<Document>) {
+    doc.pin("region", cx);
+    doc.pin("revenue", cx);
+    for region in ["East", "West"] {
+        doc.filter_by(
+            FilterChange::Pick {
+                column: "region".into(),
+                by: Match::Text,
+                value: Some(region.into()),
+            },
+            cx,
+        );
+    }
+    for op in [
+        FilterOp::GreaterThan("5".into()),
+        FilterOp::LessThan("20".into()),
+    ] {
+        doc.filter_by(
+            FilterChange::Set(Filter {
+                column: "units".into(),
+                op,
+            }),
+            cx,
+        );
+    }
+}
 
 /// The scenarios, in the order they run. Add yours here.
 fn scenarios() -> Vec<Scenario> {
@@ -57,6 +90,7 @@ fn scenarios() -> Vec<Scenario> {
     let guessed_times = "crates/core/tests/fixtures/ambiguous_datetimes.csv";
     let wide = format!("{MESSY}/07_wide_months.csv");
     let envelope = format!("{MESSY}/30_api_envelope.json");
+    let nested = format!("{MESSY}/31_nested.jsonl");
     let months = [
         "Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026", "May 2026", "Jun 2026",
     ];
@@ -68,6 +102,11 @@ fn scenarios() -> Vec<Scenario> {
             .collect::<Vec<_>>()
             .join("\n"),
     );
+    let changing = generated(
+        "changing.csv",
+        "name,city\nAda,London\nGrace,New York\n".into(),
+    );
+    let reloading = generated("reloading.csv", "name,city\nZoë,Köln\nAda,London\n".into());
     let words = generated(
         "text-only.csv",
         "name,city\nAda,London\nGrace,New York\nEdsger,Austin\nBarbara,Boston".into(),
@@ -114,6 +153,29 @@ fn scenarios() -> Vec<Scenario> {
             .settings_with(shortcuts_page)
             .settings_with(|view, window, cx| view.start_recording("find", window, cx))
             .settings_with(press("cmd-shift-e")),
+        // A file appended to while open, noticed when its window is active again.
+        Scenario::new("changed-on-disk", &changing).with(|doc, _, cx| {
+            let mut text = std::fs::read_to_string(doc.path()).unwrap();
+            text.push_str("Linus,Helsinki\n");
+            std::fs::write(doc.path(), text).unwrap();
+            doc.check_disk(cx);
+        }),
+        // Reload after a row was appended: the row shows, and the file is
+        // still read as Windows-1252, as chosen (so `ë` stays `Ã«`).
+        Scenario::new("reload-keeps-import", &reloading)
+            .action(AdjustImport)
+            .with(|doc, _, cx| {
+                doc.import_panel().update(cx, |panel, cx| {
+                    panel.set_encoding(da_core::Encoding::Windows1252, cx);
+                    panel.apply(cx);
+                })
+            })
+            .with(|doc, _, _| {
+                let mut text = std::fs::read_to_string(doc.path()).unwrap();
+                text.push_str("Linus,Helsinki\n");
+                std::fs::write(doc.path(), text).unwrap();
+            })
+            .action(document::Reload),
         Scenario::new("report-preamble", &report),
         Scenario::new("report-preamble-light", &report).light(),
         Scenario::new("report-notes", &report).with(|doc, window, cx| doc.show_notes(window, cx)),
@@ -196,6 +258,19 @@ fn scenarios() -> Vec<Scenario> {
                 doc.filter_editor()
                     .update(cx, |menu, cx| menu.apply_read_as(cx))
             }),
+        // Two pinned columns stay left of a grid scrolled to its end; two
+        // regions picked from Stats (both ticked, counts for every region)
+        // and two filters on one column, each with its chip.
+        Scenario::new("pinned-filters", &sales)
+            .width(1000.)
+            .with(pin_and_filter)
+            .select("region")
+            .action(ToggleStats)
+            .with(|doc, _, cx| doc.scroll_to_last_column(cx)),
+        // The column menu of a pinned column with two values picked.
+        Scenario::new("pinned-menu", &sales)
+            .with(pin_and_filter)
+            .with(|doc, _, cx| doc.open_menu_named("region", cx)),
         Scenario::new("read-as-misfit", &currency)
             .with(|doc, _, cx| doc.open_menu_named("region", cx))
             .with(|doc, _, cx| read_as(doc, ReadAs::Number, cx)),
@@ -297,10 +372,10 @@ fn scenarios() -> Vec<Scenario> {
             .action(ToggleChart)
             .with(|doc, _, cx| {
                 doc.filter_by(
-                    Filter {
+                    FilterChange::Set(Filter {
                         column: "region".into(),
                         op: FilterOp::Equals("North".into()),
-                    },
+                    }),
                     cx,
                 )
             }),
@@ -313,6 +388,19 @@ fn scenarios() -> Vec<Scenario> {
             })
             .action(ToggleChart),
         Scenario::new("chart-top20", &many).action(ToggleChart),
+        Scenario::new("sql-history", &sales)
+            .action(ToggleSql)
+            .with(|doc, _, cx| doc.run_sql("SELECT * FROM data", cx))
+            .with(|doc, _, cx| {
+                doc.run_sql(
+                    "SELECT region, count(*) AS orders\nFROM data\nGROUP BY region",
+                    cx,
+                )
+            })
+            .with(|doc, _, cx| {
+                doc.sql_panel()
+                    .update(cx, |panel, cx| panel.toggle_history(cx))
+            }),
         Scenario::new("chart-with-stats", &sales)
             .select("product")
             .action(ToggleStats)
@@ -401,6 +489,22 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::new("json-envelope", &envelope),
         Scenario::new("json-notes", &envelope).with(|doc, window, cx| doc.show_notes(window, cx)),
         Scenario::new("parquet-nested", format!("{MESSY}/40_nested.parquet")),
+        // The cell inspector on a list of structs, opened with Space, and
+        // closed again with Escape.
+        Scenario::new("inspector-json", &nested)
+            .with(|doc, window, cx| doc.select_cell_named(0, "items", window, cx))
+            .action(Inspect),
+        Scenario::new("inspector-json-light", &nested)
+            .light()
+            .with(|doc, window, cx| doc.select_cell_named(2, "customer.address.city", window, cx))
+            .action(Inspect),
+        Scenario::new("inspector-closed", &nested)
+            .with(|doc, window, cx| doc.select_cell_named(0, "items", window, cx))
+            .action(Inspect)
+            .action(Dismiss),
+        // As a click on the info button by "Parquet" does.
+        Scenario::new("parquet-details", format!("{MESSY}/40_nested.parquet"))
+            .with(|doc, window, cx| doc.show_notes(window, cx)),
         Scenario::new("json-chart", &envelope)
             .action(ToggleChart)
             .with(chart(ChartKind::Bar, "customer.tier", &["total"], None)),
@@ -656,6 +760,10 @@ impl Scenario {
             cx.set_global(Windows::default());
             // Never written: nothing in a scenario edits the recent list.
             cx.set_global(RecentStore::load(out_dir.join("recent.json")));
+            // Queries a scenario runs; starts empty each run.
+            let history_file = std::env::temp_dir().join(format!("da-shots-history-{name}.json"));
+            let _ = std::fs::remove_file(&history_file);
+            cx.set_global(HistoryStore::load(history_file));
             let store = cx.global_mut::<SettingsStore>();
             store.settings.theme = self.theme.into();
             store.settings.appearance = match self.mode {

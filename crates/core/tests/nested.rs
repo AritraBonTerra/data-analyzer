@@ -209,7 +209,7 @@ fn nested_parquet_opens_structs_and_counts_lists() {
             ("customer.tier".into(), "VARCHAR".into()),
             ("scores".into(), "BIGINT[]".into()),
             ("amount".into(), "DECIMAL(18,3)".into()),
-            ("seen_at".into(), "TIMESTAMP WITH TIME ZONE".into()),
+            ("seen_at".into(), "TIMESTAMP".into()),
             ("attrs".into(), "MAP(VARCHAR, BIGINT)".into()),
         ]
     );
@@ -221,13 +221,13 @@ fn nested_parquet_opens_structs_and_counts_lists() {
             Some("silver".into()),
             Some("3 items · [1, 1, 1]".into()),
             Some("12.345".into()),
-            Some("2026-01-01 01:00:00+00".into()),
+            Some("2026-01-01 01:00:00".into()),
             Some("{k=1}".into()),
         ]
     );
     assert_eq!(
         opened.dataset.summary().as_deref(),
-        Some("Nested fields opened into columns.")
+        Some("Nested fields opened into columns. Times with a zone are shown in UTC.")
     );
 }
 
@@ -398,7 +398,7 @@ fn a_dotted_column_works_everywhere() {
     let csv = temp_path(".csv");
     opened
         .dataset
-        .export(&filtered, &csv, ExportFormat::Csv)
+        .export(&filtered, &csv, ExportFormat::Csv, &|_| {})
         .unwrap();
     opened.written.push(csv.clone());
     let text = std::fs::read_to_string(&csv).unwrap();

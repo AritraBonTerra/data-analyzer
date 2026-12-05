@@ -4,13 +4,16 @@
 use std::sync::Arc;
 
 use da_core::{
-    Bin, Column, ColumnKind, ColumnSummary, Dataset, Distribution, Filter, FilterOp, Frame,
-    tidy_number,
+    Bin, Cancelled, Column, ColumnKind, ColumnSummary, Dataset, Distribution, Filter, FilterOp,
+    Frame, tidy_number,
 };
+
+use crate::filter::{FilterChange, Match, same_pick};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::document::ProfileKey;
 use crate::format::{formatted, group_digits, percent, type_label};
 use crate::theme::{self, kind_icon, tabular};
 
@@ -20,14 +23,15 @@ const TOP: usize = 12;
 
 #[derive(Clone, Debug)]
 pub enum StatsEvent {
-    AddFilter(Filter),
+    Filter(FilterChange),
     Close,
 }
 
 pub struct StatsPanel {
     column: Option<Column>,
-    /// The frame the distribution was computed for.
-    frame_id: Option<u64>,
+    /// The rows the distribution was computed for; a sorted view has the
+    /// same rows, so sorting doesn't recompute it.
+    key: Option<ProfileKey>,
     summary: Option<ColumnSummary>,
     distribution: Option<Distribution>,
     error: Option<String>,
@@ -36,13 +40,16 @@ pub struct StatsPanel {
     generation: u64,
     hovered: Option<usize>,
     scroll: ScrollHandle,
+    /// The column's picked values, ticked in its top values. While some
+    /// are, the counts leave the picks out, so every value can be picked.
+    picked: Vec<Option<String>>,
 }
 
 impl StatsPanel {
     pub fn new() -> Self {
         Self {
             column: None,
-            frame_id: None,
+            key: None,
             summary: None,
             distribution: None,
             error: None,
@@ -50,6 +57,7 @@ impl StatsPanel {
             generation: 0,
             hovered: None,
             scroll: ScrollHandle::new(),
+            picked: Vec::new(),
         }
     }
 
@@ -57,8 +65,8 @@ impl StatsPanel {
         self.column.as_ref()
     }
 
-    pub fn frame_id(&self) -> Option<u64> {
-        self.frame_id
+    pub fn key(&self) -> Option<&ProfileKey> {
+        self.key.as_ref()
     }
 
     /// Whether a distribution is still being computed. For the screenshot harness.
@@ -67,18 +75,20 @@ impl StatsPanel {
         self.loading
     }
 
-    /// Shows `column` of `frame`, computing its distribution in the background.
+    /// Shows `column` of `frame`, which holds the rows `key` says,
+    /// computing its distribution in the background.
     pub fn show(
         &mut self,
         dataset: Arc<Dataset>,
         frame: Frame,
+        key: ProfileKey,
         column: Column,
         summary: Option<ColumnSummary>,
         cx: &mut Context<Self>,
     ) {
-        let same = self.column.as_ref() == Some(&column) && self.frame_id == Some(frame.id);
+        let same = self.column.as_ref() == Some(&column) && self.key.as_ref() == Some(&key);
         self.column = Some(column.clone());
-        self.frame_id = Some(frame.id);
+        self.key = Some(key);
         self.summary = summary;
         if !same {
             self.distribution = None;
@@ -88,19 +98,26 @@ impl StatsPanel {
         self.loading = true;
         self.generation += 1;
         let generation = self.generation;
+        // Taken now, on the UI thread, so an older column's worker that
+        // starts late can't interrupt this one (see `Dataset::distribution_with`).
+        let ticket = dataset.distribution_ticket();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { dataset.distribution(&frame, &column, BINS, TOP) })
+                .background_spawn(async move {
+                    dataset.distribution_with(ticket, &frame, &column, BINS, TOP)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.loading = false;
                 match result {
                     Ok(distribution) => this.distribution = Some(distribution),
+                    // Only a cancel stops the newest request: its dataset is closing.
+                    Err(err) if err.is::<Cancelled>() => {}
                     Err(err) => this.error = Some(err.to_string()),
                 }
+                this.loading = false;
                 cx.notify();
             });
         })
@@ -114,9 +131,17 @@ impl StatsPanel {
         cx.notify();
     }
 
+    /// Ticks the column's picked values; see [`crate::filter::picked`].
+    pub fn set_picked(&mut self, picked: Vec<Option<String>>, cx: &mut Context<Self>) {
+        if self.picked != picked {
+            self.picked = picked;
+            cx.notify();
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.column = None;
-        self.frame_id = None;
+        self.key = None;
         self.summary = None;
         self.distribution = None;
         self.generation += 1;
@@ -271,10 +296,10 @@ impl StatsPanel {
                             }))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let (Some(column), (Some(a), Some(b))) = (&column, &range) {
-                                    cx.emit(StatsEvent::AddFilter(Filter {
+                                    cx.emit(StatsEvent::Filter(FilterChange::Set(Filter {
                                         column: column.name.clone(),
                                         op: FilterOp::Between(a.clone(), b.clone()),
-                                    }));
+                                    })));
                                 }
                             }))
                             .child(div().w_full().h(height).rounded_t(px(2.)).bg(
@@ -323,15 +348,20 @@ impl StatsPanel {
         let max = values.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1) as f32;
         let muted = cx.theme().muted_foreground;
 
+        // `pick` is the value a click ticks or unticks (`Some(None)` for null).
         let row =
             |ix: usize,
              label: SharedString,
              count: u64,
              is_null: bool,
-             filter: Option<FilterOp>| {
+             pick: Option<Option<String>>| {
                 let share = count as f32 / max;
                 let column = column.clone();
-                let clickable = filter.is_some();
+                let clickable = pick.is_some();
+                let checked = pick.as_ref().is_some_and(|v| {
+                    let by = column.as_ref().map_or(Match::Text, Match::of);
+                    self.picked.iter().any(|p| same_pick(by, p, v))
+                });
                 v_flex()
                     .id(("cat", ix))
                     .w_full()
@@ -344,10 +374,11 @@ impl StatsPanel {
                         this.cursor_pointer()
                             .hover(|s| s.bg(cx.theme().secondary_hover))
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                if let (Some(column), Some(op)) = (&column, &filter) {
-                                    cx.emit(StatsEvent::AddFilter(Filter {
+                                if let (Some(column), Some(value)) = (&column, &pick) {
+                                    cx.emit(StatsEvent::Filter(FilterChange::Pick {
                                         column: column.name.clone(),
-                                        op: op.clone(),
+                                        by: Match::of(column),
+                                        value: value.clone(),
                                     }));
                                 }
                             }))
@@ -357,6 +388,15 @@ impl StatsPanel {
                             .w_full()
                             .justify_between()
                             .gap(px(8.))
+                            .when(checked, |this| {
+                                this.child(
+                                    Icon::empty()
+                                        .path("icons/check.svg")
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(palette.accent),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -364,6 +404,7 @@ impl StatsPanel {
                                     .truncate()
                                     .text_sm()
                                     .when(is_null, |this| this.text_color(palette.null))
+                                    .when(checked, |this| this.font_weight(FontWeight::MEDIUM))
                                     .child(label),
                             )
                             .child(
@@ -400,27 +441,34 @@ impl StatsPanel {
             .iter()
             .enumerate()
             .map(|(ix, (value, count))| match value {
-                Some(v) if v.is_empty() => row(
-                    ix,
-                    "(empty text)".into(),
-                    *count,
-                    true,
-                    Some(FilterOp::Equals(String::new())),
-                ),
+                Some(v) if v.is_empty() => {
+                    row(ix, "(empty text)".into(), *count, true, Some(value.clone()))
+                }
                 Some(v) => row(
                     ix,
                     formatted(format, v).unwrap_or_else(|| v.clone()).into(),
                     *count,
                     false,
-                    Some(FilterOp::Equals(v.clone())),
+                    Some(value.clone()),
                 ),
-                None => row(ix, "null".into(), *count, true, Some(FilterOp::IsNull)),
+                None => row(ix, "null".into(), *count, true, Some(None)),
             })
             .collect();
         if other > 0 {
             rows.push(row(values.len(), "Other values".into(), other, true, None));
         }
-        v_flex().w_full().children(rows)
+        v_flex()
+            .w_full()
+            .children(rows)
+            .when(!self.picked.is_empty(), |this| {
+                this.child(
+                    div()
+                        .pt(px(6.))
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Counts ignore which values are picked."),
+                )
+            })
     }
 
     fn render_distribution(&self, cx: &mut Context<Self>) -> Div {
