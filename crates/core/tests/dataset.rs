@@ -269,11 +269,15 @@ fn a_cancelled_export_leaves_no_file_and_keeps_the_old_one() {
     let s = Scratch::new();
     let csv = s.write("src.csv", "n\n1\n");
     let ds = s.open(&csv);
-    // Enough rows that the export is still running when progress first reports.
-    let SqlOutcome::Rows(big) = ds.query("SELECT range AS n FROM range(2000000)").unwrap() else {
+    // Slow enough to write, even in a release build, that the export is still
+    // running when progress first reports (after 100 ms): wide text rows,
+    // gzipped by the `.gz` name.
+    let sql = "SELECT i, md5(CAST(i AS VARCHAR)) AS a, md5(CAST(-i AS VARCHAR)) AS b \
+               FROM range(2000000) t(i)";
+    let SqlOutcome::Rows(big) = ds.query(sql).unwrap() else {
         panic!("expected rows");
     };
-    let out = s.write("out.csv", "keep me");
+    let out = s.write("out.csv.gz", "keep me");
     let err = ds
         .export(&big, &out, ExportFormat::Csv, &|_| ds.cancel_export())
         .unwrap_err();
