@@ -407,6 +407,55 @@ fn sort_filter_and_search() {
 }
 
 #[test]
+fn one_of_and_facets() {
+    let s = Scratch::new();
+    let (ds, base) = numbers(&s);
+    let filter = |column: &str, op| Filter {
+        column: column.into(),
+        op,
+    };
+
+    // Picked values let both sets of rows through; numbers match as shown.
+    let picked = ViewSpec {
+        filters: vec![filter(
+            "n",
+            FilterOp::OneOf(vec!["3".into(), "4".into(), "5".into()]),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(ds.apply(&base, &picked).unwrap().rows, Some(3));
+
+    // Two filters on one column both hold.
+    let range = ViewSpec {
+        filters: vec![
+            filter("n", FilterOp::GreaterThan("10".into())),
+            filter("n", FilterOp::LessThan("20".into())),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(ds.apply(&base, &range).unwrap().rows, Some(9));
+
+    // A facet reads the filtered rows in place, without a table.
+    let fizz = ViewSpec {
+        filters: vec![filter("label", FilterOp::OneOf(vec!["fizz".into()]))],
+        sort: vec![SortKey {
+            column: "n".into(),
+            descending: true,
+        }],
+        ..Default::default()
+    };
+    let facet = ds.facet(&base, &fizz);
+    assert_eq!(facet.rows, None);
+    match ds.distribution(&facet, &facet.columns[1], 10, 5).unwrap() {
+        Distribution::Categories { values, other } => {
+            assert_eq!(values, vec![(Some("fizz".into()), 34)]);
+            assert_eq!(other, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn summaries_and_distributions() {
     let s = Scratch::new();
     let (ds, frame) = numbers(&s);

@@ -55,6 +55,13 @@ pub struct GridDelegate {
     filtered: HashSet<String>,
     profiles: Vec<Option<ColumnProfile>>,
     visible: Range<usize>,
+    /// Columns pinned to the left edge, by name, in the order pinned.
+    pinned: Vec<String>,
+    /// The frame's columns in the order shown: pinned first, then the rest
+    /// as in the frame. See [`GridDelegate::data_col`].
+    order: Vec<usize>,
+    /// How many of `order`'s first columns are pinned.
+    pinned_count: usize,
 }
 
 /// Rows shown for CSV/JSON files before they're fully loaded.
@@ -76,6 +83,9 @@ impl GridDelegate {
             filtered: HashSet::new(),
             profiles: Vec::new(),
             visible: 0..0,
+            pinned: Vec::new(),
+            order: Vec::new(),
+            pinned_count: 0,
         }
     }
 
@@ -85,6 +95,50 @@ impl GridDelegate {
 
     pub fn rows(&self) -> u64 {
         self.rows
+    }
+
+    /// The frame column shown at table column `col_ix`, or `None` for the
+    /// row-number gutter (table column 0). Pinned columns come first, so
+    /// every table-column index goes through here to reach the frame's.
+    pub fn data_col(&self, col_ix: usize) -> Option<usize> {
+        self.order.get(col_ix.checked_sub(1)?).copied()
+    }
+
+    /// The column widths as the table draws them now, at actual size, in
+    /// the frame's column order. `zoom` is the zoom they're drawn at.
+    pub fn drawn_widths(table: &TableState<Self>, zoom: f32) -> Vec<f32> {
+        let delegate = table.delegate();
+        let mut widths = vec![0.0; delegate.order.len()];
+        for (ix, &col) in delegate.order.iter().enumerate() {
+            match table.col_width(ix + 1) {
+                Some(width) => widths[col] = f32::from(width) / zoom,
+                None => return Vec::new(),
+            }
+        }
+        widths
+    }
+
+    /// Pins the columns named in `pinned` to the left edge, in that order.
+    /// Names the frame doesn't have are kept for frames that do.
+    pub fn set_pinned(&mut self, pinned: Vec<String>) {
+        self.pinned = pinned;
+        self.reorder();
+    }
+
+    /// Works out the order columns are shown in from the frame and the pins.
+    fn reorder(&mut self) {
+        let columns = self.frame.as_ref().map_or(&[][..], |f| &f.columns[..]);
+        let pinned: Vec<usize> = self
+            .pinned
+            .iter()
+            .filter_map(|name| columns.iter().position(|c| &c.name == name))
+            .collect();
+        self.pinned_count = pinned.len();
+        self.order = pinned
+            .iter()
+            .copied()
+            .chain((0..columns.len()).filter(|col| !pinned.contains(col)))
+            .collect();
     }
 
     /// Shows `frame`. `widths` carries over user-resized column widths when the
@@ -108,6 +162,7 @@ impl GridDelegate {
         self.gutter_width = format::gutter_width(self.rows);
         self.dataset = Some(dataset);
         self.frame = Some(frame);
+        self.reorder();
     }
 
     pub fn clear(&mut self) {
@@ -118,6 +173,8 @@ impl GridDelegate {
         self.cache.reset(self.epoch);
         self.widths.clear();
         self.profiles.clear();
+        self.pinned.clear();
+        self.reorder();
     }
 
     pub fn set_empty_message(&mut self, message: impl Into<SharedString>) {
@@ -286,6 +343,12 @@ impl GridDelegate {
         }
     }
 
+    /// The frame column at table column `col_ix`, with its index.
+    fn data_column(&self, col_ix: usize) -> Option<(usize, &da_core::Column)> {
+        let col = self.data_col(col_ix)?;
+        Some((col, self.frame.as_ref()?.columns.get(col)?))
+    }
+
     fn sort_state(&self, name: &str) -> Option<(usize, bool)> {
         self.sort
             .iter()
@@ -409,8 +472,7 @@ impl TableDelegate for GridDelegate {
                 .selectable(false)
                 .p_0();
         }
-        let col = col_ix - 1;
-        let Some(column) = self.frame.as_ref().and_then(|f| f.columns.get(col)) else {
+        let Some((col, column)) = self.data_column(col_ix) else {
             return Column::new("", "");
         };
         let width = self.widths.get(col).copied().unwrap_or(140.0);
@@ -419,6 +481,7 @@ impl TableDelegate for GridDelegate {
             .width(theme::scaled(width, cx))
             .max_width(theme::scaled(2000., cx))
             .movable(false)
+            .when(col_ix <= self.pinned_count, |c| c.fixed_left())
             .map(|c| {
                 if column.kind == ColumnKind::Number {
                     c.text_right()
@@ -438,8 +501,7 @@ impl TableDelegate for GridDelegate {
         if col_ix == 0 {
             return div().size_full().bg(palette.gutter).into_any_element();
         }
-        let col = col_ix - 1;
-        let Some(column) = self.frame.as_ref().and_then(|f| f.columns.get(col)) else {
+        let Some((col, column)) = self.data_column(col_ix) else {
             return div().into_any_element();
         };
         // The unit, if any, follows the name in muted ink.
@@ -609,12 +671,10 @@ impl TableDelegate for GridDelegate {
                 .child(format::group_digits(row_ix as u64 + 1))
                 .into_any_element();
         }
-        let col = col_ix - 1;
-        let is_number = self
-            .frame
-            .as_ref()
-            .and_then(|f| f.columns.get(col))
-            .is_some_and(|c| c.kind == ColumnKind::Number);
+        let Some((col, column)) = self.data_column(col_ix) else {
+            return div().into_any_element();
+        };
+        let is_number = column.kind == ColumnKind::Number;
         match self.cache.cell(row_ix as u64, col) {
             None => {
                 // Not loaded yet: a quiet placeholder bar.
@@ -649,7 +709,10 @@ impl TableDelegate for GridDelegate {
         if col_ix == 0 {
             return (row_ix + 1).to_string();
         }
-        match self.cache.cell(row_ix as u64, col_ix - 1) {
+        let Some(col) = self.data_col(col_ix) else {
+            return String::new();
+        };
+        match self.cache.cell(row_ix as u64, col) {
             Some(Some(text)) => text.to_string(),
             _ => String::new(),
         }

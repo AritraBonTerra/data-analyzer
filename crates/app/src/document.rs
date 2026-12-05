@@ -28,7 +28,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 
 use crate::chart::{self, ChartEvent, ChartPanel};
-use crate::filter::{FilterEditor, FilterEvent, MenuFor};
+use crate::filter::{self as filters, FilterChange, FilterEditor, FilterEvent, MenuFor};
 use crate::format::{formatted, group_digits, percent, plural};
 use crate::grid::{GridDelegate, GridEvent, PREVIEW_ROWS};
 use crate::import::{ImportEvent, ImportPanel, Reading};
@@ -390,7 +390,12 @@ pub struct Document {
     /// before profiles were kept. A Parquet file replaced on disk changes
     /// rows without moving it; reopening the file does.
     data_epoch: u64,
+    /// The selected column, as an index into the view's columns.
     selected_column: Option<usize>,
+    /// Columns pinned to the grid's left edge, by name, in the order
+    /// pinned. They stay pinned through sorts, filters and SQL results
+    /// that have them, and go when another part is opened.
+    pinned: Vec<String>,
     /// Where the open column menu is anchored, if one is open.
     header_menu: Option<Point<Pixels>>,
     /// A column menu to initialise on the next render (it needs the window).
@@ -429,10 +434,7 @@ impl Document {
                 return;
             }
             this.table.update(cx, |table, cx| {
-                let columns = table.delegate().column_count();
-                let widths = (1..=columns)
-                    .filter_map(|ix| table.col_width(ix).map(|w| f32::from(w) / before))
-                    .collect();
+                let widths = GridDelegate::drawn_widths(table, before);
                 table.delegate_mut().set_widths(widths);
                 table.refresh(cx);
             });
@@ -513,6 +515,7 @@ impl Document {
             profile_generation: 0,
             data_epoch: 0,
             selected_column: None,
+            pinned: Vec::new(),
             header_menu: None,
             pending_menu: None,
             pending_errors: Vec::new(),
@@ -568,6 +571,7 @@ impl Document {
         // No disk checks until the reopen takes a new stamp.
         self.stamp = None;
         self.selected_column = None;
+        self.pinned.clear();
         self.part = part;
         self.adjusting = false;
         self.notes_at = None;
@@ -867,9 +871,7 @@ impl Document {
         let zoom = theme::zoom(cx);
         self.table.update(cx, |table, cx| {
             // The table reports widths as drawn; the delegate keeps them at actual size.
-            let widths: Vec<f32> = (0..frame.columns.len())
-                .filter_map(|ix| table.col_width(ix + 1).map(|w| f32::from(w) / zoom))
-                .collect();
+            let widths = GridDelegate::drawn_widths(table, zoom);
             let delegate = table.delegate_mut();
             delegate.set_frame(dataset, frame, widths);
             delegate.set_sort(sort);
@@ -1161,11 +1163,31 @@ impl Document {
         }
     }
 
-    /// Adds `filter`, replacing any existing filter on the same column.
-    fn add_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.spec.filters.retain(|f| f.column != filter.column);
-        self.spec.filters.push(filter);
+    /// Changes the filters as [`FilterChange::apply_to`] says.
+    fn add_filter(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        change.apply_to(&mut self.spec.filters);
         self.apply(Busy::Filtering, cx);
+        // Ticks the picked values in the Stats panel right away.
+        self.refresh_stats(cx);
+    }
+
+    /// Pins the column to the grid's left edge, after any pinned already,
+    /// or unpins it.
+    fn pin_column(&mut self, column: &str, pinned: bool, cx: &mut Context<Self>) {
+        self.pinned.retain(|name| name != column);
+        if pinned {
+            self.pinned.push(column.to_string());
+        }
+        let (pinned, zoom) = (self.pinned.clone(), theme::zoom(cx));
+        self.table.update(cx, |table, cx| {
+            // Widths resized by hand live in the table; keep them through the reorder.
+            let widths = GridDelegate::drawn_widths(table, zoom);
+            let delegate = table.delegate_mut();
+            delegate.set_widths(widths);
+            delegate.set_pinned(pinned);
+            table.refresh(cx);
+            cx.notify();
+        });
     }
 
     fn remove_filter(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1251,9 +1273,9 @@ impl Document {
         cx: &mut Context<Self>,
     ) {
         if let TableEvent::SelectCell(_, col) = event
-            && *col > 0
+            && let Some(col) = self.table.read(cx).delegate().data_col(*col)
         {
-            self.select_column(col - 1, cx);
+            self.select_column(col, cx);
         }
     }
 
@@ -1274,8 +1296,10 @@ impl Document {
             .spec
             .filters
             .iter()
-            .find(|f| f.column == column.name)
-            .cloned();
+            .filter(|f| f.column == column.name)
+            .cloned()
+            .collect();
+        let pinned = self.pinned.contains(&column.name);
         let sketch = self.sketch_for(col);
         // Columns of the file itself can be read another way; Parquet
         // columns are typed already.
@@ -1292,7 +1316,8 @@ impl Document {
         self.pending_menu = Some(MenuFor {
             col_ix: col,
             column,
-            filter: existing,
+            filters: existing,
+            pinned,
             sketch,
             read_as,
         });
@@ -1308,9 +1333,12 @@ impl Document {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.header_menu = None;
+        // Picking a value keeps the menu open for the next.
+        if !matches!(event, FilterEvent::Change(FilterChange::Pick { .. })) {
+            self.header_menu = None;
+        }
         match event {
-            FilterEvent::Apply(filter) => self.add_filter(filter.clone(), cx),
+            FilterEvent::Change(change) => self.add_filter(change.clone(), cx),
             FilterEvent::Clear(column) => {
                 self.spec.filters.retain(|f| &f.column != column);
                 self.apply(Busy::Filtering, cx);
@@ -1327,6 +1355,7 @@ impl Document {
             FilterEvent::ReadAs { column, read_as } => {
                 self.read_column_as(column.clone(), *read_as, cx)
             }
+            FilterEvent::Pin { column, pinned } => self.pin_column(column, *pinned, cx),
             FilterEvent::Dismiss => {}
         }
         cx.notify();
@@ -1339,7 +1368,7 @@ impl Document {
         cx: &mut Context<Self>,
     ) {
         match event {
-            StatsEvent::AddFilter(filter) => self.add_filter(filter.clone(), cx),
+            StatsEvent::Filter(change) => self.add_filter(change.clone(), cx),
             StatsEvent::Close => {
                 self.show_stats = false;
                 crate::refresh_menus(cx);
@@ -1371,7 +1400,27 @@ impl Document {
             return;
         }
         let summary = self.summary_for(&column);
+        // While values of the column are picked, its distribution leaves
+        // the picks out, so values not picked yet can still be picked.
+        let picked = filters::picked(&self.spec.filters, &column.name);
+        let source = match self.source {
+            Source::Query => self.query_frame.clone(),
+            Source::File => self.base.clone(),
+        };
+        // Reading a facet is what costs; making one is free.
+        let (frame, key) = match source.filter(|_| !picked.is_empty()) {
+            Some(source) => {
+                let spec = ViewSpec {
+                    filters: filters::without_picks(&self.spec.filters, &column.name),
+                    ..self.spec.clone()
+                };
+                let key = ProfileKey::new(source.id, self.data_epoch, &spec);
+                (dataset.facet(&source, &spec), key)
+            }
+            None => (frame, key),
+        };
         self.stats.update(cx, |stats, cx| {
+            stats.set_picked(picked, cx);
             if stats.column() == Some(&column) && stats.key() == Some(&key) {
                 stats.set_summary(summary, cx);
             } else {
@@ -1445,7 +1494,7 @@ impl Document {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChartEvent::AddFilter(filter) => self.add_filter(filter.clone(), cx),
+            ChartEvent::AddFilter(filter) => self.add_filter(FilterChange::Set(filter.clone()), cx),
             ChartEvent::ShowSql(sql) => {
                 self.show_sql = true;
                 self.sql.update(cx, |panel, cx| {
@@ -1692,8 +1741,9 @@ impl Document {
         let table = self.table.read(cx);
         let delegate = table.delegate();
         let text = match selection {
-            TableSelection::Cell(row, col) if col > 0 => delegate
-                .cell(row as u64, col - 1)
+            TableSelection::Cell(row, col) => delegate
+                .data_col(col)
+                .and_then(|col| delegate.cell(row as u64, col))
                 .map(|cell| cell.unwrap_or("").to_string()),
             TableSelection::Row(row) => delegate.row_cells(row as u64).map(|cells| {
                 cells
@@ -1702,7 +1752,9 @@ impl Document {
                     .collect::<Vec<_>>()
                     .join("\t")
             }),
-            TableSelection::Column(col) if col > 0 => self.column_name(col - 1),
+            TableSelection::Column(col) => {
+                delegate.data_col(col).and_then(|col| self.column_name(col))
+            }
             _ => None,
         };
         if let Some(text) = text {
@@ -2538,9 +2590,12 @@ impl Document {
                 .child(self.busy.label())
         });
 
-        let selection = match self.table.read(cx).selection() {
-            TableSelection::Cell(row, col) if col > 0 => self
-                .column_name(col - 1)
+        let table = self.table.read(cx);
+        let selection = match table.selection() {
+            TableSelection::Cell(row, col) => table
+                .delegate()
+                .data_col(col)
+                .and_then(|col| self.column_name(col))
                 .map(|name| format!("Row {} · {name}", group_digits(row as u64 + 1))),
             TableSelection::Row(row) => Some(format!("Row {}", group_digits(row as u64 + 1))),
             _ => None,
@@ -2801,9 +2856,23 @@ impl Document {
         self.apply(Busy::Searching, cx);
     }
 
-    /// Adds a filter, as a column menu or a click on a chart bar does.
-    pub(crate) fn filter_by(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.add_filter(filter, cx);
+    /// Changes the filters, as a column menu, a Stats category or a click
+    /// on a chart bar does.
+    pub(crate) fn filter_by(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        self.add_filter(change, cx);
+    }
+
+    /// Pins the column called `name`, as its menu's "Pin column" does.
+    pub(crate) fn pin(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.pin_column(name, true, cx);
+    }
+
+    /// Scrolls the grid to its last column.
+    pub(crate) fn scroll_to_last_column(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let last = table.delegate().column_count();
+            table.scroll_to_col(last, cx);
+        });
     }
 
     /// The column menu, for steps that use it as a user would.
@@ -2875,12 +2944,8 @@ fn strip_text(summary: Option<&str>, adjusted: bool, conversions: &[Conversion])
 fn describe_filter(op: &FilterOp, format: Option<NumberFormat>) -> String {
     let show = |v: &str| formatted(format, v).unwrap_or_else(|| tidy_number(v));
     match op {
-        FilterOp::Equals(v) => format!("= {}", show(v)),
-        FilterOp::NotEquals(v) => format!("≠ {}", show(v)),
-        FilterOp::GreaterThan(v) => format!("> {}", show(v)),
-        FilterOp::LessThan(v) => format!("< {}", show(v)),
         FilterOp::Between(a, b) => format!("{} – {}", show(a), show(b)),
-        other => other.describe(),
+        other => other.describe_with(show),
     }
 }
 

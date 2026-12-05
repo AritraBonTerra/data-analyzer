@@ -1114,6 +1114,29 @@ impl Dataset {
         })
     }
 
+    /// The rows of `base` that pass `spec`'s filters and search, read in
+    /// place: a subquery rather than a table, so nothing runs until it's
+    /// read, and its row count is unknown. For a one-off read like a
+    /// column's distribution; sorting is left out.
+    pub fn facet(&self, base: &Frame, spec: &ViewSpec) -> Frame {
+        let spec = ViewSpec {
+            sort: Vec::new(),
+            ..spec.clone()
+        };
+        Frame {
+            id: self.next_id(),
+            relation: format!(
+                "(SELECT * FROM {}{})",
+                base.relation,
+                spec.clauses(&base.columns)
+            ),
+            columns: base.columns.clone(),
+            rows: None,
+            // Keeps `base`'s table, which the subquery reads, alive.
+            _table: base._table.clone(),
+        }
+    }
+
     /// Runs SQL where the file is the view `data`. Queries that return rows
     /// become a frame you can page, sort and profile like the file itself.
     pub fn query(&self, sql: &str) -> Result<SqlOutcome> {

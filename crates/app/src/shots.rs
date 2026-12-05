@@ -35,6 +35,7 @@ use gpui_kit::{
 use da_core::{Aggregate, ChartKind, ChartSpec, Filter, FilterOp, ReadAs};
 
 use crate::document::{AdjustImport, Document, ToggleChart, ToggleStats};
+use crate::filter::FilterChange;
 use crate::recent::RecentStore;
 use crate::settings::{self, Appearance, SettingsStore};
 use crate::settings_window::{Page, SettingsView};
@@ -42,6 +43,34 @@ use crate::workspace::Workspace;
 use crate::{Windows, document, filter, import};
 
 const MESSY: &str = "crates/core/tests/fixtures/messy";
+
+/// Pins `region` and `revenue`, picks two regions and keeps `units`
+/// between 5 and 20 with two filters.
+fn pin_and_filter(doc: &mut Document, _: &mut Window, cx: &mut Context<Document>) {
+    doc.pin("region", cx);
+    doc.pin("revenue", cx);
+    for region in ["East", "West"] {
+        doc.filter_by(
+            FilterChange::Pick {
+                column: "region".into(),
+                value: Some(region.into()),
+            },
+            cx,
+        );
+    }
+    for op in [
+        FilterOp::GreaterThan("5".into()),
+        FilterOp::LessThan("20".into()),
+    ] {
+        doc.filter_by(
+            FilterChange::Set(Filter {
+                column: "units".into(),
+                op,
+            }),
+            cx,
+        );
+    }
+}
 
 /// The scenarios, in the order they run. Add yours here.
 fn scenarios() -> Vec<Scenario> {
@@ -224,6 +253,19 @@ fn scenarios() -> Vec<Scenario> {
                 doc.filter_editor()
                     .update(cx, |menu, cx| menu.apply_read_as(cx))
             }),
+        // Two pinned columns stay left of a grid scrolled to its end; two
+        // regions picked from Stats (both ticked, counts for every region)
+        // and two filters on one column, each with its chip.
+        Scenario::new("pinned-filters", &sales)
+            .width(1000.)
+            .with(pin_and_filter)
+            .select("region")
+            .action(ToggleStats)
+            .with(|doc, _, cx| doc.scroll_to_last_column(cx)),
+        // The column menu of a pinned column with two values picked.
+        Scenario::new("pinned-menu", &sales)
+            .with(pin_and_filter)
+            .with(|doc, _, cx| doc.open_menu_named("region", cx)),
         Scenario::new("read-as-misfit", &currency)
             .with(|doc, _, cx| doc.open_menu_named("region", cx))
             .with(|doc, _, cx| read_as(doc, ReadAs::Number, cx)),
@@ -325,10 +367,10 @@ fn scenarios() -> Vec<Scenario> {
             .action(ToggleChart)
             .with(|doc, _, cx| {
                 doc.filter_by(
-                    Filter {
+                    FilterChange::Set(Filter {
                         column: "region".into(),
                         op: FilterOp::Equals("North".into()),
-                    },
+                    }),
                     cx,
                 )
             }),
