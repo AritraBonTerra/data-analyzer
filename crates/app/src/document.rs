@@ -10,8 +10,8 @@ use std::time::Duration;
 use da_core::{
     Cancelled, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter, Distribution,
     Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed, ImportPlan, NumberFormat,
-    OpenOptions, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions, ViewSpec, Workbook,
-    tidy_number,
+    OpenOptions, ParquetDetails, Part, ReadAs, RowRole, SortKey, SqlOutcome, ValueOptions,
+    ViewSpec, Workbook, tidy_number,
 };
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -202,6 +202,14 @@ impl Choices {
     }
 }
 
+/// A Parquet file's footer details for File notes, read in the background
+/// the first time File notes opens.
+enum ParquetInfo {
+    Unread,
+    Reading,
+    Read(Result<ParquetDetails, String>),
+}
+
 /// SUMMARIZE + sketches for one frame, shared with the header and stats panel.
 struct Profile {
     frame_id: u64,
@@ -215,6 +223,8 @@ pub struct Document {
     name: SharedString,
     state: DocState,
     dataset: Option<Arc<Dataset>>,
+    /// The file's kind, set when it first opens and kept while it reopens.
+    kind: Option<FileKind>,
     /// The whole file.
     base: Option<Frame>,
     /// The last SQL result, when the grid is showing one, and its query.
@@ -239,6 +249,7 @@ pub struct Document {
     adjusting: bool,
     /// Where the open File notes popover is anchored, if it is open.
     notes_at: Option<Point<Pixels>>,
+    parquet: ParquetInfo,
     /// Where the open Details popover is anchored, if it is open.
     details_at: Option<Point<Pixels>>,
     busy: Busy,
@@ -342,6 +353,7 @@ impl Document {
             name,
             state: DocState::Opening,
             dataset: None,
+            kind: None,
             base: None,
             query_frame: None,
             query_sql: None,
@@ -356,6 +368,7 @@ impl Document {
             workbook: None,
             adjusting: false,
             notes_at: None,
+            parquet: ParquetInfo::Unread,
             details_at: None,
             busy: Busy::Idle,
             apply_generation: 0,
@@ -415,6 +428,7 @@ impl Document {
         self.part = part;
         self.adjusting = false;
         self.notes_at = None;
+        self.parquet = ParquetInfo::Unread;
         self.details_at = None;
         self.busy = Busy::Idle;
         // Results from the old dataset's filters or queries must not land here.
@@ -453,6 +467,7 @@ impl Document {
                 }
                 match opened {
                     Ok((dataset, frame)) => {
+                        this.kind = Some(dataset.kind());
                         this.parts = dataset.parts().to_vec();
                         this.part = Some(dataset.part());
                         this.workbook = dataset.workbook();
@@ -1540,12 +1555,17 @@ impl Document {
 
     fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let kind = da_core::FileKind::detect(&self.path)
-            .map(|k| k.label())
-            .unwrap_or("");
+        let kind = crate::welcome::kind_label(&self.path);
         let size = std::fs::metadata(&self.path)
+            .ok()
+            .filter(|m| m.is_file())
             .map(|m| human_bytes(m.len()))
             .unwrap_or_default();
+        // Parquet has no import strip, so its File notes open from here.
+        let parquet = self
+            .dataset
+            .as_ref()
+            .is_some_and(|d| d.kind() == FileKind::Parquet);
         let focus = self.focus_handle.clone();
 
         TitleBar::new()
@@ -1583,7 +1603,22 @@ impl Document {
                                 } else {
                                     format!("{kind} · {size}")
                                 }),
-                            )),
+                            ))
+                            .when(parquet, |this| {
+                                this.child(
+                                    Button::new("parquet-details")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::empty().path("icons/info.svg"))
+                                        .tooltip("Parquet details")
+                                        .toggled(self.notes_at.is_some())
+                                        .on_click(cx.listener(
+                                            |this, event: &ClickEvent, _, cx| {
+                                                this.toggle_notes(event.position(), cx)
+                                            },
+                                        )),
+                                )
+                            }),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1678,7 +1713,7 @@ impl Document {
     /// scrolling sideways when they don't fit. DuckDB's estimates show as
     /// `≈`, except on the open tab once its rows are counted.
     fn render_parts(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let database = FileKind::detect(&self.path) == Some(FileKind::Database);
+        let database = self.kind == Some(FileKind::Database);
         if self.parts.is_empty() || (self.parts.len() < 2 && !database) {
             return None;
         }
@@ -1823,14 +1858,7 @@ impl Document {
                 })
                 .when(show_actions && !dataset.notes().is_empty(), |this| {
                     this.child(link("file-notes", "File notes", cx).on_click(cx.listener(
-                        |this, event: &ClickEvent, _, cx| {
-                            this.notes_at = match this.notes_at {
-                                Some(_) => None,
-                                None => Some(event.position()),
-                            };
-                            this.details_at = None;
-                            cx.notify();
-                        },
+                        |this, event: &ClickEvent, _, cx| this.toggle_notes(event.position(), cx),
                     )))
                 })
                 .when_some(
@@ -1851,11 +1879,110 @@ impl Document {
         )
     }
 
+    /// Opens File notes anchored at `at`, or closes it if open. The first
+    /// time for a Parquet file, its details are read in the background.
+    fn toggle_notes(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.notes_at = match self.notes_at {
+            Some(_) => None,
+            None => Some(at),
+        };
+        self.details_at = None;
+        self.read_parquet_details(cx);
+        cx.notify();
+    }
+
+    /// Reads the open Parquet file's details for File notes, once per open.
+    fn read_parquet_details(&mut self, cx: &mut Context<Self>) {
+        let Some(dataset) = self.dataset.clone() else {
+            return;
+        };
+        if dataset.kind() != FileKind::Parquet || !matches!(self.parquet, ParquetInfo::Unread) {
+            return;
+        }
+        self.parquet = ParquetInfo::Reading;
+        let generation = self.open_generation;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move { dataset.parquet_details() })
+                .await
+                .map_err(|err| format!("{err:#}"));
+            let _ = this.update(cx, |this, cx| {
+                if this.open_generation == generation {
+                    this.parquet = ParquetInfo::Read(read);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The "Parquet file" section of File notes: what the footer says, or a
+    /// folder's totals. Key/value metadata too long to read shows its size.
+    fn render_parquet(&self, folder: bool, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let row = |label: &str, value: String| {
+            h_flex()
+                .gap(px(10.))
+                .py(px(3.))
+                .items_start()
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .truncate()
+                        .child(SharedString::from(label.to_string())),
+                )
+                .child(div().flex_1().min_w_0().child(SharedString::from(value)))
+        };
+        let mut rows = Vec::new();
+        match &self.parquet {
+            ParquetInfo::Unread | ParquetInfo::Reading => {
+                rows.push(row("", "Reading…".into()));
+            }
+            ParquetInfo::Read(Err(err)) => rows.push(row("Couldn't read", err.clone())),
+            ParquetInfo::Read(Ok(d)) => {
+                if folder {
+                    rows.push(row("Files", group_digits(d.files)));
+                }
+                rows.push(row("Rows", group_digits(d.rows)));
+                rows.push(row("Row groups", group_digits(d.row_groups)));
+                rows.push(row("Compression", d.compression.join(", ")));
+                rows.push(row("Compressed size", human_bytes(d.compressed_bytes)));
+                if let Some(by) = &d.created_by {
+                    rows.push(row("Created by", by.clone()));
+                }
+                rows.extend(d.key_values.iter().map(|kv| {
+                    let value = kv
+                        .value
+                        .clone()
+                        .unwrap_or_else(|| format!("{} of data", human_bytes(kv.bytes)));
+                    row(&kv.key, value)
+                }));
+            }
+        }
+        v_flex()
+            .child(
+                div()
+                    .py(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if folder {
+                        "Parquet folder"
+                    } else {
+                        "Parquet file"
+                    }),
+            )
+            .children(rows)
+    }
+
     /// The File notes popover: each set-aside line with its number and role.
     /// For JSON, the fields beside the records, each `key: value` alone.
+    /// For Parquet, a section with what the file's footer says.
     fn render_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let position = self.notes_at?;
         let dataset = self.dataset.as_ref()?;
+        let parquet = (dataset.kind() == FileKind::Parquet)
+            .then(|| self.render_parquet(dataset.is_folder(), cx));
         let notes = dataset.notes();
         let muted = cx.theme().muted_foreground;
         let json = dataset.kind() == FileKind::Json;
@@ -1950,24 +2077,28 @@ impl Document {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("File notes"),
                                     )
-                                    .child(div().text_color(muted).child(heading))
-                                    .child(
-                                        div()
-                                            .id("copy-notes")
-                                            .text_color(theme::palette(cx).accent)
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(cx.theme().foreground))
-                                            .child("Copy")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
-                                                this.notes_at = None;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .when(!notes.is_empty(), |this| {
+                                        this.child(div().text_color(muted).child(heading)).child(
+                                            div()
+                                                .id("copy-notes")
+                                                .text_color(theme::palette(cx).accent)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(cx.theme().foreground))
+                                                .child("Copy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_text.clone(),
+                                                        ),
+                                                    );
+                                                    this.notes_at = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             )
-                            .children(rows),
+                            .children(rows)
+                            .children(parquet),
                     ),
             )
             .with_priority(2)
@@ -2461,6 +2592,7 @@ impl Document {
     pub(crate) fn show_notes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let right = window.viewport_size().width - px(12.);
         self.notes_at = Some(point(right, theme::scaled(TOOLBAR_HEIGHT + 20., cx)));
+        self.read_parquet_details(cx);
         cx.notify();
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,10 +12,11 @@ use crate::clean::{
 };
 use crate::encoding::{self, Decode, Encoding};
 use crate::excel::{self, Workbook};
-use crate::format::FileKind;
+use crate::format::{self, FileKind};
 use crate::import::{self, Delimiter, Import, ImportPlan, Load, Note, Part, Preview, Scan};
 use crate::layout;
 use crate::nested::{self, Opened};
+use crate::parquet::{self, ParquetDetails};
 use crate::sql::{ViewSpec, quote_ident, quote_str};
 
 /// Broad type families, used for alignment, filters and which chart to draw.
@@ -238,6 +240,8 @@ pub struct Dataset {
     workbook: Option<Arc<Workbook>>,
     /// The open table or view of a DuckDB file, like `src."main"."sales"`.
     table: Option<String>,
+    /// For a folder of Parquet files, the files and how they're read.
+    folder: Option<Folder>,
     session_dir: PathBuf,
     root: Mutex<Option<Connection>>,
     loaded: AtomicBool,
@@ -270,8 +274,12 @@ impl Dataset {
                 .canonicalize()
                 .with_context(|| format!("couldn't find {}", path.display()))?,
         };
-        let kind = FileKind::detect(&path)
-            .ok_or_else(|| anyhow!("Data Analyzer can't open this kind of file"))?;
+        let folder = path.is_dir().then(|| parquet_folder(&path)).transpose()?;
+        let kind = match folder {
+            Some(_) => FileKind::Parquet,
+            None => FileKind::detect(&path)
+                .ok_or_else(|| anyhow!("Data Analyzer can't open this kind of file"))?,
+        };
 
         let session_dir = options.cache_dir.join(format!(
             "session-{}-{}",
@@ -324,6 +332,7 @@ impl Dataset {
             import: Import::unscanned(),
             workbook: kept,
             table: None,
+            folder,
             session_dir,
             root: Mutex::new(Some(conn)),
             loaded: AtomicBool::new(!kind.needs_materialize()),
@@ -772,13 +781,17 @@ impl Dataset {
         self.opened.lock().unwrap().wrap(&self.raw())
     }
 
-    /// The rows as read: the loaded table, the Parquet file, the DuckDB
-    /// file's table, or the reader of a CSV/JSON file not loaded yet.
+    /// The rows as read: the loaded table, the Parquet file or folder, the
+    /// DuckDB file's table, or the reader of a CSV/JSON file not loaded yet.
+    /// A folder's files are matched by column name, so a column some files
+    /// lack is empty there, and `key=value` folders add their key as a column
+    /// (see [`parquet_folder`]).
     fn raw(&self) -> String {
         match self.kind {
-            FileKind::Parquet => {
-                format!("read_parquet({})", quote_str(&self.path.to_string_lossy()))
-            }
+            FileKind::Parquet => match &self.folder {
+                Some(folder) => folder.relation.clone(),
+                None => format!("read_parquet({})", quote_str(&self.path.to_string_lossy())),
+            },
             FileKind::Database => self.table.clone().unwrap_or_default(),
             kind if kind.needs_materialize() && !self.is_loaded() => {
                 self.reader(*self.level.lock().unwrap())
@@ -837,6 +850,25 @@ impl Dataset {
 
     pub fn kind(&self) -> FileKind {
         self.kind
+    }
+
+    /// Whether this is a folder of Parquet files, read as one table.
+    pub fn is_folder(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    /// What the Parquet file's footer says (rows, row groups, codecs, writer,
+    /// key/value metadata), or a folder's totals. Reads every footer of a
+    /// folder, so call it when asked for, not on open. Fails for other kinds.
+    pub fn parquet_details(&self) -> Result<ParquetDetails> {
+        if self.kind != FileKind::Parquet {
+            bail!("not a Parquet file");
+        }
+        let files = match &self.folder {
+            Some(folder) => file_list(&folder.files),
+            None => quote_str(&self.path.to_string_lossy()),
+        };
+        parquet::details(&self.connection()?, &files, self.is_folder())
     }
 
     /// The tables in the file: one per table found on each sheet or in the
@@ -1232,6 +1264,25 @@ impl Dataset {
 
     /// Writes every row of `frame` to `path`.
     pub fn export(&self, frame: &Frame, path: &Path, format: ExportFormat) -> Result<()> {
+        // Parquet is read in place, so writing over a file being read would
+        // destroy it mid-read.
+        if self.kind == FileKind::Parquet
+            && let Some(dest) = resolve(path)
+        {
+            let inputs = match &self.folder {
+                Some(folder) => folder.files.as_slice(),
+                None => std::slice::from_ref(&self.path),
+            };
+            if inputs
+                .iter()
+                .any(|f| f.canonicalize().is_ok_and(|f| f == dest))
+            {
+                bail!(
+                    "can't export onto {}, which the open table reads; choose another name or folder",
+                    dest.display()
+                );
+            }
+        }
         let options = match format {
             ExportFormat::Csv => "FORMAT csv, HEADER true",
             ExportFormat::Tsv => "FORMAT csv, HEADER true, DELIMITER '\t'",
@@ -1364,6 +1415,82 @@ fn database_tables(conn: &Connection) -> Result<Vec<(Part, String)>> {
         })?
         .collect::<duckdb::Result<_>>()?;
     Ok(tables)
+}
+
+/// A folder of Parquet files opened as one table.
+struct Folder {
+    /// The files read, sorted. Listed at open, so files added later, such as
+    /// an export into the folder, don't join the table.
+    files: Vec<PathBuf>,
+    /// The relation reading `files` (see [`parquet_folder`]).
+    relation: String,
+}
+
+/// Lists the Parquet files in the folder `dir` and how to read them as one
+/// table. Files are matched by column name; files under the same `key=value`
+/// folder keys are read together so the keys become columns, and the groups
+/// are stacked by name, a key a group lacks being NULL there. Fails when
+/// there are no files, when a folder in it can't be read, or when a path
+/// would read as a glob.
+fn parquet_folder(dir: &Path) -> Result<Folder> {
+    let mut files: Vec<PathBuf> = format::parquet_files(dir).collect::<std::io::Result<_>>()?;
+    if files.is_empty() {
+        bail!("the folder has no Parquet files (.parquet or .pq)");
+    }
+    if files
+        .iter()
+        .any(|f| f.to_string_lossy().contains(['*', '?', '[']))
+    {
+        bail!("can't open a folder whose paths have *, ? or [ in them; rename or move it first");
+    }
+    files.sort();
+    let mut groups: BTreeMap<Vec<&str>, Vec<&PathBuf>> = BTreeMap::new();
+    for file in &files {
+        let folders = file.strip_prefix(dir).ok().and_then(Path::parent);
+        let mut keys: Vec<&str> = folders
+            .into_iter()
+            .flat_map(Path::components)
+            .filter_map(|c| c.as_os_str().to_str()?.split_once('='))
+            .map(|(key, _)| key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        keys.sort_unstable();
+        groups.entry(keys).or_default().push(file);
+    }
+    // Each group guesses its key types on its own, so one could read a key as
+    // a date and another as a number, and the stack would fail. With several
+    // groups the keys are kept as text.
+    let autocast = if groups.len() > 1 {
+        ", hive_types_autocast = false"
+    } else {
+        ""
+    };
+    let reads: Vec<String> = groups
+        .into_values()
+        .map(|group| {
+            format!(
+                "read_parquet({}, union_by_name = true{autocast})",
+                file_list(group)
+            )
+        })
+        .collect();
+    let relation = match reads.as_slice() {
+        [one] => one.clone(),
+        _ => {
+            let selects: Vec<String> = reads.iter().map(|r| format!("SELECT * FROM {r}")).collect();
+            format!("({})", selects.join(" UNION ALL BY NAME "))
+        }
+    };
+    Ok(Folder { files, relation })
+}
+
+/// `files` as a DuckDB list of strings, like `['/d/a.parquet']`.
+fn file_list<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> String {
+    let quoted: Vec<String> = files
+        .into_iter()
+        .map(|f| quote_str(&f.to_string_lossy()))
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 /// `path` made absolute with links resolved, through its folder when the

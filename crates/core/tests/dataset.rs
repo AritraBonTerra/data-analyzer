@@ -851,3 +851,308 @@ fn dotted_duckdb_names_are_quoted_in_labels() {
         ]
     );
 }
+
+/// Writes a folder of Parquet files partitioned `region=0..2` (30 rows),
+/// plus `region=3/extra.pq` with an extra column (1 row) and files that
+/// aren't Parquet, and returns it.
+fn parquet_folder(s: &Scratch) -> PathBuf {
+    let dir = s.0.join("sales");
+    let quoted = |p: &Path| format!("'{}'", p.display());
+    std::fs::create_dir_all(dir.join("region=3")).unwrap();
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT range AS id, range % 3 AS region, 'n' || range AS name FROM range(30))
+                 TO {} (FORMAT parquet, PARTITION_BY (region));
+             COPY (SELECT 30 AS id, 'n30' AS name, 'late' AS note) TO {} (FORMAT parquet);",
+            quoted(&dir),
+            quoted(&dir.join("region=3/extra.pq")),
+        ))
+        .unwrap();
+    std::fs::write(dir.join("_SUCCESS"), "").unwrap();
+    dir
+}
+
+#[test]
+fn a_folder_of_parquet_files_opens_as_one_table() {
+    let s = Scratch::new();
+    let dir = parquet_folder(&s);
+    assert_eq!(FileKind::detect(&dir), Some(FileKind::Parquet));
+
+    let ds = s.open(&dir);
+    assert_eq!(ds.kind(), FileKind::Parquet);
+    assert!(ds.is_folder() && ds.is_loaded());
+    let base = ds.frame().unwrap();
+    assert_eq!(base.rows, Some(31));
+    let mut columns = names(&base);
+    columns.sort();
+    assert_eq!(columns, ["id", "name", "note", "region"]);
+
+    let spec = ViewSpec {
+        sort: vec![SortKey {
+            column: "id".into(),
+            descending: true,
+        }],
+        filters: vec![Filter {
+            column: "region".into(),
+            op: FilterOp::Equals("1".into()),
+        }],
+        search: String::new(),
+    };
+    let view = ds.apply(&base, &spec).unwrap();
+    assert_eq!(view.rows, Some(10));
+    let id = names(&view).iter().position(|c| *c == "id").unwrap();
+    assert_eq!(cells(&ds.fetch(&view, 0, 1).unwrap())[0][id], "28");
+
+    let out = s.0.join("region1.csv");
+    ds.export(&view, &out, ExportFormat::Csv).unwrap();
+    assert_eq!(std::fs::read_to_string(out).unwrap().lines().count(), 11);
+
+    let details = ds.parquet_details().unwrap();
+    assert_eq!((details.files, details.rows), (4, 31));
+    assert!(details.row_groups >= 4 && details.compressed_bytes > 0);
+    assert!(details.created_by.is_none() && details.key_values.is_empty());
+}
+
+#[test]
+fn folders_without_parquet_or_with_glob_paths_are_refused() {
+    let s = Scratch::new();
+    let open = |dir: &Path| {
+        Dataset::open(
+            dir,
+            &OpenOptions {
+                cache_dir: s.0.join("cache"),
+                ..Default::default()
+            },
+        )
+    };
+
+    let plain = s.0.join("plain");
+    std::fs::create_dir_all(plain.join(".hidden")).unwrap();
+    std::fs::write(plain.join("a.csv"), "a\n1\n").unwrap();
+    std::fs::write(plain.join(".hidden/b.parquet"), "").unwrap();
+    assert_eq!(FileKind::detect(&plain), None);
+    let err = open(&plain).err().unwrap().to_string();
+    assert!(err.contains("no Parquet files"), "{err}");
+
+    let globby = s.0.join("runs[1]");
+    std::fs::create_dir_all(&globby).unwrap();
+    std::fs::copy(fixture("messy/40_nested.parquet"), globby.join("a.parquet")).unwrap();
+    let err = open(&globby).err().unwrap().to_string();
+    assert!(err.contains("rename"), "{err}");
+}
+
+/// Writes `rows` rows of `SELECT ...` (`select` gives the columns) as Parquet
+/// at `path`, making its folders.
+fn write_parquet(path: &Path, select: &str, rows: u32) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT {select} FROM range({rows})) TO '{}' (FORMAT parquet)",
+            path.display()
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_folder_reads_the_visible_files_listed_at_open() {
+    let s = Scratch::new();
+    let dir = s.0.join("flat");
+    write_parquet(&dir.join("a.parquet"), "range AS id", 2);
+    write_parquet(&dir.join("B.PQ"), "range AS id", 3);
+    write_parquet(&dir.join("sub/c.Parquet"), "range AS id", 1);
+    // Hidden files and folders aren't part of the table.
+    write_parquet(&dir.join(".d.parquet"), "range AS id", 5);
+    write_parquet(&dir.join(".cache/e.parquet"), "range AS id", 7);
+
+    let ds = s.open(&dir);
+    let base = ds.frame().unwrap();
+    assert_eq!(base.rows, Some(6));
+    assert_eq!(ds.parquet_details().unwrap().files, 3);
+
+    // A new file in the folder, like an export, doesn't join the open table.
+    ds.export(&base, &dir.join("export.parquet"), ExportFormat::Parquet)
+        .unwrap();
+    assert_eq!(ds.frame().unwrap().rows, Some(6));
+    assert_eq!(ds.parquet_details().unwrap().files, 3);
+
+    // Writing over a file the table reads is refused, however it's named.
+    for target in [dir.join("a.parquet"), dir.join("sub/../B.PQ")] {
+        let err = ds
+            .export(&base, &target, ExportFormat::Csv)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the open table reads"), "{err}");
+    }
+    assert_eq!(
+        s.open(&dir.join("a.parquet")).frame().unwrap().rows,
+        Some(2)
+    );
+}
+
+#[test]
+fn a_folder_mixing_loose_and_partitioned_files_keeps_the_partition_column() {
+    let s = Scratch::new();
+    let dir = s.0.join("mixed");
+    write_parquet(&dir.join("loose.parquet"), "range AS id", 2);
+    write_parquet(&dir.join("region=eu/part.parquet"), "range + 10 AS id", 3);
+
+    let ds = s.open(&dir);
+    let base = ds.frame().unwrap();
+    assert_eq!(base.rows, Some(5));
+    let mut columns = names(&base);
+    columns.sort();
+    assert_eq!(columns, ["id", "region"]);
+
+    let missing = |op| {
+        let spec = ViewSpec {
+            filters: vec![Filter {
+                column: "region".into(),
+                op,
+            }],
+            ..Default::default()
+        };
+        ds.apply(&base, &spec).unwrap().rows
+    };
+    assert_eq!(missing(FilterOp::IsNull), Some(2));
+    assert_eq!(missing(FilterOp::Equals("eu".into())), Some(3));
+}
+
+#[test]
+fn a_folder_with_conflicting_key_types_across_groups_opens() {
+    // Each group alone would read `day` as a date and as a number.
+    let s = Scratch::new();
+    let dir = s.0.join("keys");
+    write_parquet(&dir.join("day=2024-01-01/a.parquet"), "range AS id", 2);
+    write_parquet(&dir.join("day=5/shop=x/b.parquet"), "range AS id", 3);
+
+    let ds = s.open(&dir);
+    let base = ds.frame().unwrap();
+    assert_eq!(base.rows, Some(5));
+    let day = names(&base).iter().position(|c| *c == "day").unwrap();
+    let mut days: Vec<String> = cells(&ds.fetch(&base, 0, 5).unwrap())
+        .into_iter()
+        .map(|row| row[day].clone())
+        .collect();
+    days.sort();
+    days.dedup();
+    assert_eq!(days, ["2024-01-01", "5"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_with_an_unreadable_subfolder_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new();
+    let dir = s.0.join("locked");
+    write_parquet(&dir.join("a.parquet"), "range AS id", 2);
+    let locked = dir.join("region=eu");
+    write_parquet(&locked.join("b.parquet"), "range AS id", 3);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway, so there's nothing to check.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let opened = (!readable).then(|| {
+        Dataset::open(
+            &dir,
+            &OpenOptions {
+                cache_dir: s.0.join("cache"),
+                ..Default::default()
+            },
+        )
+    });
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Some(opened) = opened else { return };
+    let err = opened.err().unwrap().to_string();
+    assert!(
+        err.contains("can't read") && err.contains("region=eu"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_follows_links_to_files_but_not_folders() {
+    let s = Scratch::new();
+    let dir = s.0.join("linked");
+    write_parquet(&dir.join("a.parquet"), "range AS id", 2);
+    write_parquet(&s.0.join("outside/b.parquet"), "range AS id", 3);
+    std::os::unix::fs::symlink(s.0.join("outside/b.parquet"), dir.join("y.parquet")).unwrap();
+    std::os::unix::fs::symlink(s.0.join("outside"), dir.join("x.pq")).unwrap();
+
+    std::os::unix::fs::symlink(s.0.join("gone.parquet"), dir.join("z.parquet")).unwrap();
+
+    let ds = s.open(&dir);
+    assert_eq!(ds.frame().unwrap().rows, Some(5));
+    assert_eq!(ds.parquet_details().unwrap().files, 2);
+    drop(ds);
+
+    // A link whose target can't be reached is an error, not missing rows.
+    use std::os::unix::fs::PermissionsExt;
+    let outside = s.0.join("outside");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway, so there's nothing to check.
+    let reachable = std::fs::metadata(outside.join("b.parquet")).is_ok();
+    let opened = (!reachable).then(|| {
+        Dataset::open(
+            &dir,
+            &OpenOptions {
+                cache_dir: s.0.join("cache"),
+                ..Default::default()
+            },
+        )
+    });
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Some(opened) = opened else { return };
+    let err = opened.err().unwrap().to_string();
+    assert!(
+        err.contains("can't read") && err.contains("y.parquet"),
+        "{err}"
+    );
+}
+
+#[test]
+fn parquet_details_read_the_footer() {
+    let s = Scratch::new();
+    let details = s
+        .open(&fixture("messy/40_nested.parquet"))
+        .parquet_details()
+        .unwrap();
+    assert_eq!(details.files, 1);
+    assert!(details.rows > 0 && details.row_groups >= 1);
+    assert!(!details.compression.is_empty(), "{details:?}");
+    assert!(details.created_by.is_some());
+
+    let path = s.0.join("kv.parquet");
+    let long_text = "word ".repeat(60);
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT 1 AS a) TO '{}' (FORMAT parquet, COMPRESSION zstd,
+                 KV_METADATA {{owner: 'data team', blob: '{}', notes: '{long_text}'}})",
+            path.display(),
+            "x".repeat(300),
+        ))
+        .unwrap();
+    let details = s.open(&path).parquet_details().unwrap();
+    assert_eq!(details.compression, ["ZSTD"]);
+    let find = |key: &str| {
+        details
+            .key_values
+            .iter()
+            .find(|kv| kv.key == key)
+            .unwrap_or_else(|| panic!("{key} in {details:?}"))
+    };
+    assert_eq!(find("owner").value.as_deref(), Some("data team"));
+    // Long text without spaces is a blob: size only.
+    assert_eq!(
+        (find("blob").value.as_deref(), find("blob").bytes),
+        (None, 300)
+    );
+    let notes = find("notes").value.clone().unwrap();
+    assert_eq!(notes.chars().count(), 201);
+    assert!(notes.ends_with('…'));
+
+    let csv = s.open(&s.write("a.csv", "a\n1\n"));
+    assert!(csv.parquet_details().is_err());
+}

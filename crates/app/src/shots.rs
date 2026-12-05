@@ -401,6 +401,9 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::new("json-envelope", &envelope),
         Scenario::new("json-notes", &envelope).with(|doc, window, cx| doc.show_notes(window, cx)),
         Scenario::new("parquet-nested", format!("{MESSY}/40_nested.parquet")),
+        // As a click on the info button by "Parquet" does.
+        Scenario::new("parquet-details", format!("{MESSY}/40_nested.parquet"))
+            .with(|doc, window, cx| doc.show_notes(window, cx)),
         Scenario::new("json-chart", &envelope)
             .action(ToggleChart)
             .with(chart(ChartKind::Bar, "customer.tier", &["total"], None)),

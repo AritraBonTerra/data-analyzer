@@ -51,6 +51,10 @@
 //! DuckDB files: a `.duckdb` file is attached read-only as the database
 //! `src`, and each table and view is a part. Like Parquet, its text columns
 //! stay text; structs open into columns and zoned times show in UTC.
+//!
+//! Parquet: a file, or a folder of them (any depth, `key=value` partition
+//! folders becoming columns), is queried in place as one table.
+//! [`Dataset::parquet_details`] reads what the footers say.
 
 mod chart;
 mod clean;
@@ -61,6 +65,7 @@ mod format;
 mod import;
 mod layout;
 mod nested;
+mod parquet;
 mod profile;
 mod sql;
 
@@ -77,5 +82,6 @@ pub use encoding::Encoding;
 pub use excel::Workbook;
 pub use format::FileKind;
 pub use import::{Delimiter, ImportPlan, Note, Part, Preview, PreviewRow, RowRole, Rows};
+pub use parquet::{KeyValue, ParquetDetails};
 pub use profile::{Bin, ColumnSummary, Distribution, tidy_number};
 pub use sql::{Filter, FilterOp, SortKey, ViewSpec};
