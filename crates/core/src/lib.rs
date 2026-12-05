@@ -64,8 +64,8 @@ pub use chart::{
 };
 pub use clean::{Conversion, Decimal, Fit, Guessed, NumberFormat, ReadAs, ValueOptions};
 pub use dataset::{
-    Cancelled, Column, ColumnKind, Dataset, ExportFormat, Frame, OpenOptions, Page, QueryTicket,
-    SqlOutcome, clean_cache, remove_own_sessions,
+    Cancelled, Column, ColumnKind, Dataset, DistributionTicket, ExportFormat, Frame, OpenOptions,
+    Page, ProfileTicket, QueryTicket, SqlOutcome, clean_cache, remove_own_sessions,
 };
 pub use encoding::Encoding;
 pub use format::FileKind;

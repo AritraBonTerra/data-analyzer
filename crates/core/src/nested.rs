@@ -227,6 +227,14 @@ fn open(
     }
 }
 
+/// `column` in SQL, made a plain UTC time if it is a time with a zone, so
+/// `epoch` or `date_trunc` on it needs no ICU. The file's own columns are
+/// opened this way already, but a SQL result's are not.
+pub(crate) fn plain_time(column: &Column) -> String {
+    let col = quote_ident(&column.name);
+    in_utc(&col, &column.sql_type).unwrap_or(col)
+}
+
 /// `expr` as a plain UTC time when `ty` is a time with a zone, in micro- or
 /// nanoseconds; `None` for any other type. The time is rebuilt from its
 /// count since 1970, which needs no ICU. The infinities have no count, so

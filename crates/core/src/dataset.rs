@@ -151,6 +151,15 @@ impl ExportFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryTicket(u64);
 
+/// Orders profile requests; see [`Dataset::profile_ticket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileTicket(pub(crate) u64);
+
+/// Orders Stats panel distribution requests; see
+/// [`Dataset::distribution_ticket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistributionTicket(pub(crate) u64);
+
 /// Returned (inside `anyhow::Error`) when work was cancelled or superseded.
 /// Check with `err.is::<Cancelled>()` and ignore it.
 #[derive(Debug)]
@@ -235,13 +244,23 @@ pub struct Dataset {
     /// Reader fallback level that last worked for CSV/JSON.
     level: Mutex<u8>,
     load_cancelled: AtomicBool,
-    load_interrupt: Mutex<Option<Arc<InterruptHandle>>>,
-    view_interrupt: Mutex<Option<Arc<InterruptHandle>>>,
-    query_interrupt: Mutex<Option<Arc<InterruptHandle>>>,
+    load_interrupt: Slot,
+    view_interrupt: Slot,
+    query_interrupt: Slot,
     /// The running [`Dataset::chart`]; a newer chart interrupts it.
-    pub(crate) chart_interrupt: Mutex<Option<Arc<InterruptHandle>>>,
+    pub(crate) chart_interrupt: Slot,
+    /// The running [`Dataset::summarize`], [`Dataset::sketches`] and
+    /// [`Dataset::distribution`]: one each, since the app runs the first
+    /// two side by side for the same view.
+    pub(crate) summary_interrupt: Slot,
+    pub(crate) sketch_interrupt: Slot,
+    pub(crate) distribution_interrupt: Slot,
     /// The most recently issued [`QueryTicket`]; older tickets are stale.
     latest_query: AtomicU64,
+    /// The most recently issued [`ProfileTicket`]; older tickets are stale.
+    pub(crate) latest_profile: AtomicU64,
+    /// The most recently issued [`DistributionTicket`]; older tickets are stale.
+    pub(crate) latest_distribution: AtomicU64,
     notice: Mutex<Option<String>>,
     unused: Unused,
 }
@@ -314,7 +333,12 @@ impl Dataset {
             view_interrupt: Mutex::new(None),
             query_interrupt: Mutex::new(None),
             chart_interrupt: Mutex::new(None),
+            summary_interrupt: Mutex::new(None),
+            sketch_interrupt: Mutex::new(None),
+            distribution_interrupt: Mutex::new(None),
             latest_query: AtomicU64::new(0),
+            latest_profile: AtomicU64::new(0),
+            latest_distribution: AtomicU64::new(0),
             notice: Mutex::new(None),
             unused: Unused::default(),
         };
@@ -1055,10 +1079,7 @@ impl Dataset {
             return Ok(base.clone());
         }
         let conn = self.connection()?;
-        let handle = conn.interrupt_handle();
-        if let Some(previous) = self.view_interrupt.lock().unwrap().replace(handle.clone()) {
-            previous.interrupt();
-        }
+        let latest = Latest::start(&self.view_interrupt, &conn);
         let id = self.next_id();
         let table = format!("_view_{id}");
         let created = conn.execute_batch(&format!(
@@ -1067,7 +1088,7 @@ impl Dataset {
             spec.clauses(&base.columns)
         ));
         if let Err(err) = created {
-            return Err(if is_current(&self.view_interrupt, &handle) {
+            return Err(if latest.is_current() {
                 err.into()
             } else {
                 Cancelled.into()
@@ -1106,21 +1127,13 @@ impl Dataset {
             bail!("type a query first");
         }
         let conn = self.connection()?;
-        let handle = conn.interrupt_handle();
-        {
-            let mut slot = self.query_interrupt.lock().unwrap();
-            if self.latest_query.load(Ordering::Acquire) != ticket.0 {
-                return Err(Cancelled.into());
-            }
-            if let Some(previous) = slot.replace(handle.clone()) {
-                previous.interrupt();
-            }
-        }
+        let latest =
+            Latest::start_with(&self.query_interrupt, &conn, &self.latest_query, ticket.0)?;
         let table = format!("_query_{}", self.next_id());
         let as_table =
             // The newline keeps a trailing `-- comment` from swallowing the `)`.
             conn.execute_batch(&format!("CREATE TABLE {table} AS SELECT * FROM ({sql}\n)"));
-        let cancelled = || !is_current(&self.query_interrupt, &handle);
+        let cancelled = || !latest.is_current();
         match as_table {
             Ok(()) => {
                 let owner = self.scratch_table(&table);
@@ -1151,6 +1164,36 @@ impl Dataset {
         if let Some(handle) = slot.take() {
             handle.interrupt();
         }
+    }
+
+    /// Claims the next profile slot, as [`Dataset::query_ticket`] does for
+    /// SQL: take it on the UI thread, then pass it to
+    /// [`Dataset::summarize_with`] and [`Dataset::sketches_with`] on workers.
+    pub fn profile_ticket(&self) -> ProfileTicket {
+        ProfileTicket(self.latest_profile.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Stops a running [`Dataset::summarize_with`] and
+    /// [`Dataset::sketches_with`], and voids tickets whose workers haven't
+    /// started yet; they return [`Cancelled`].
+    pub fn cancel_profile(&self) {
+        cancel(
+            &self.latest_profile,
+            &[&self.summary_interrupt, &self.sketch_interrupt],
+        );
+    }
+
+    /// Claims the next distribution slot: take it on the UI thread when the
+    /// Stats panel's selection changes, then pass it to
+    /// [`Dataset::distribution_with`] on a worker.
+    pub fn distribution_ticket(&self) -> DistributionTicket {
+        DistributionTicket(self.latest_distribution.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Stops a running [`Dataset::distribution_with`] and voids tickets
+    /// whose workers haven't started yet; they return [`Cancelled`].
+    pub fn cancel_distribution(&self) {
+        cancel(&self.latest_distribution, &[&self.distribution_interrupt]);
     }
 
     /// Writes every row of `frame` to `path`.
@@ -1235,16 +1278,87 @@ fn process_alive(pid: i32) -> bool {
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Whether `handle` still belongs to the latest call. Newer calls replace it,
-/// and cancelling removes it.
-pub(crate) fn is_current(
-    slot: &Mutex<Option<Arc<InterruptHandle>>>,
-    handle: &Arc<InterruptHandle>,
-) -> bool {
-    slot.lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, handle))
+/// Where the running call of one kind keeps its interrupt handle.
+pub(crate) type Slot = Mutex<Option<Arc<InterruptHandle>>>;
+
+/// Voids every ticket `issued` has numbered so far and interrupts the calls
+/// running in `slots`.
+fn cancel(issued: &AtomicU64, slots: &[&Slot]) {
+    issued.fetch_add(1, Ordering::AcqRel);
+    for slot in slots {
+        if let Some(handle) = slot.lock().unwrap().take() {
+            handle.interrupt();
+        }
+    }
+}
+
+/// One call of a kind where only the newest result matters, like a sort or
+/// a chart: the next call of the kind interrupts it.
+pub(crate) struct Latest<'a> {
+    slot: &'a Slot,
+    handle: Arc<InterruptHandle>,
+}
+
+impl<'a> Latest<'a> {
+    /// Makes the work on `conn` the latest in `slot`, interrupting the call
+    /// it replaces.
+    pub(crate) fn start(slot: &'a Slot, conn: &Connection) -> Self {
+        let handle = conn.interrupt_handle();
+        if let Some(previous) = slot.lock().unwrap().replace(handle.clone()) {
+            previous.interrupt();
+        }
+        Self { slot, handle }
+    }
+
+    /// Like [`Latest::start`], for a request numbered `ticket` when it was
+    /// made: if `issued` has numbered a newer one (or a cancel) since, it
+    /// fails with [`Cancelled`] without interrupting anything, so a worker
+    /// that starts late never cancels the request that replaced it.
+    pub(crate) fn start_with(
+        slot: &'a Slot,
+        conn: &Connection,
+        issued: &AtomicU64,
+        ticket: u64,
+    ) -> Result<Self> {
+        let handle = conn.interrupt_handle();
+        let mut current = slot.lock().unwrap();
+        if issued.load(Ordering::Acquire) != ticket {
+            return Err(Cancelled.into());
+        }
+        if let Some(previous) = current.replace(handle.clone()) {
+            previous.interrupt();
+        }
+        drop(current);
+        Ok(Self { slot, handle })
+    }
+
+    /// Whether this is still the latest call. Newer calls replace it, and
+    /// cancelling removes it. DuckDB forgets an interrupt that lands
+    /// between two statements, so a call running several checks this
+    /// between them.
+    pub(crate) fn is_current(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.handle))
+    }
+
+    /// Fails with [`Cancelled`] once a newer call has started; checked
+    /// before each further statement.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.finish(Ok(()))
+    }
+
+    /// `result`, or [`Cancelled`] once a newer call has started, whatever
+    /// the result: an interrupted statement fails with DuckDB's own error.
+    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        if self.is_current() {
+            result
+        } else {
+            Err(Cancelled.into())
+        }
+    }
 }
 
 fn count(conn: &Connection, relation: &str) -> Result<u64> {

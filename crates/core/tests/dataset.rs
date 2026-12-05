@@ -353,6 +353,36 @@ fn summaries_and_distributions() {
         }
         other => panic!("{other:?}"),
     }
+    // No rows at all, with or without a total to count against.
+    let none = ds
+        .apply(
+            &frame,
+            &ViewSpec {
+                search: "no such value".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(none.rows, Some(0));
+    for column in none.columns.iter() {
+        assert_eq!(
+            ds.distribution(&none, column, 10, 5).unwrap(),
+            Distribution::Empty
+        );
+    }
+
+    // No values listed still counts the rows.
+    let SqlOutcome::Rows(one) = ds.query("SELECT 'a' AS v").unwrap() else {
+        panic!("no rows");
+    };
+    assert_eq!(
+        ds.distribution(&one, &one.columns[0], 10, 0).unwrap(),
+        Distribution::Categories {
+            values: Vec::new(),
+            other: 1
+        }
+    );
+
     let sketches = ds.sketches(&frame).unwrap();
     assert_eq!(sketches.len(), 3);
     assert!(
@@ -460,6 +490,20 @@ fn sql_queries() {
     assert!(err.to_lowercase().contains("syntax"), "{err}");
 }
 
+/// `Dataset::frame()` counts the rows as they are now, rows SQL added
+/// among them.
+#[test]
+fn frame_counts_rows_sql_added() {
+    let s = Scratch::new();
+    let (ds, before) = numbers(&s);
+    assert_eq!(before.rows, Some(101));
+    assert!(matches!(
+        ds.query("INSERT INTO _data SELECT * FROM _data").unwrap(),
+        SqlOutcome::Done
+    ));
+    assert_eq!(ds.frame().unwrap().rows, Some(202));
+}
+
 #[test]
 fn frames_stay_readable_while_held() {
     let s = Scratch::new();
@@ -511,6 +555,38 @@ fn cancelled_query_returns_promptly() {
     let (result, elapsed) = worker.join().unwrap();
     assert!(result.unwrap_err().is::<Cancelled>());
     assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// A frame that takes seconds to profile in a debug build.
+fn slow_to_profile(ds: &Dataset) -> Frame {
+    let sql = "SELECT i, i % 1000 AS g, i * 0.5 AS h, md5(CAST(i AS VARCHAR)) AS s, \
+               DATE '2020-01-01' + CAST(i % 3000 AS INTEGER) AS d FROM range(200000) t(i)";
+    let SqlOutcome::Rows(frame) = ds.query(sql).unwrap() else {
+        panic!("no rows");
+    };
+    frame
+}
+
+/// The app profiles a view's summary and sketches side by side, with one
+/// ticket, while the Stats panel computes a distribution: they must not
+/// interrupt each other.
+#[test]
+fn summary_and_sketches_run_side_by_side() {
+    let s = Scratch::new();
+    let (ds, _) = numbers(&s);
+    let slow = slow_to_profile(&ds);
+    let ticket = ds.profile_ticket();
+    std::thread::scope(|scope| {
+        let summary = scope.spawn(|| ds.summarize_with(ticket, &slow));
+        let sketches = ds.sketches_with(ticket, &slow);
+        let distribution = ds.distribution(&slow, &slow.columns[1], 10, 5);
+        assert_eq!(sketches.unwrap().len(), 5);
+        assert!(matches!(
+            distribution.unwrap(),
+            Distribution::Categories { .. } | Distribution::Histogram(_)
+        ));
+        assert_eq!(summary.join().unwrap().unwrap().len(), 5);
+    });
 }
 
 #[test]

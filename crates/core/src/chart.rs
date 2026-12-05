@@ -5,13 +5,14 @@
 //! readable SQL over `data` for Show SQL. No UI types live here.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use duckdb::{Connection, InterruptHandle, Row};
+use duckdb::{Connection, Row};
 
 use crate::clean::{NumberFormat, group_thousands};
-use crate::dataset::{Cancelled, Column, ColumnKind, Dataset, Frame, is_current};
+use crate::dataset::{Column, ColumnKind, Dataset, Frame, Latest, is_list};
+use crate::nested::plain_time;
 use crate::profile::{self, tidy_number};
 use crate::sql::{Filter, FilterOp, ViewSpec, quote_ident};
 
@@ -64,22 +65,25 @@ impl ChartKind {
         }
     }
 
-    /// Whether `column` can be this chart's X: any column for a bar (its
-    /// values become categories), a date or number for a line or
-    /// histogram, a number for a scatter.
+    /// Whether `column` can be this chart's X: any column but a struct or
+    /// map for a bar (its values become categories), a date or number for
+    /// a line or histogram, a number for a scatter. A list of anything fits
+    /// a bar only: it has no single value to place on an axis.
     pub fn fits_x(self, column: &Column) -> bool {
+        let scalar = !is_list(&column.sql_type);
         match self {
-            Self::Bar => column.kind != ColumnKind::Other,
+            Self::Bar => column.kind != ColumnKind::Other || !scalar,
             Self::Line | Self::Histogram => {
-                matches!(column.kind, ColumnKind::Number | ColumnKind::Temporal)
+                scalar && matches!(column.kind, ColumnKind::Number | ColumnKind::Temporal)
             }
-            Self::Scatter => column.kind == ColumnKind::Number,
+            Self::Scatter => scalar && column.kind == ColumnKind::Number,
         }
     }
 
-    /// Whether `column` can be a Y: numbers only, for every kind that has one.
+    /// Whether `column` can be a Y: numbers only, not lists of them, for
+    /// every kind that has one.
     pub fn fits_y(self, column: &Column) -> bool {
-        self.uses_y() && column.kind == ColumnKind::Number
+        self.uses_y() && column.kind == ColumnKind::Number && !is_list(&column.sql_type)
     }
 
     /// Whether `column` can split the chart into coloured series: text or yes/no.
@@ -219,8 +223,14 @@ impl ChartSpec {
     /// | date | none | line, row count |
     /// | number | number | scatter |
     /// | number | none | histogram of X |
+    /// | list | number | bar, sum of Y |
+    /// | list | none | bar, row count |
+    ///
+    /// A Y that isn't a number (a list of them included) is dropped.
     pub fn for_columns(x: &Column, y: Option<&Column>) -> Self {
+        let y = y.filter(|y| ChartKind::Bar.fits_y(y));
         let kind = match (x.kind, y.is_some()) {
+            _ if is_list(&x.sql_type) => ChartKind::Bar,
             (ColumnKind::Temporal, _) => ChartKind::Line,
             (ColumnKind::Number, true) => ChartKind::Scatter,
             (ColumnKind::Number, false) => ChartKind::Histogram,
@@ -235,23 +245,25 @@ impl ChartSpec {
     }
 
     /// The chart the panel opens with. X is the selected column, or else the
-    /// first text, then date, then number column. Y is the measure (the
-    /// first currency column, else the last number column not named like an
-    /// id), except under a number X, which gets a histogram. Then
-    /// [`ChartSpec::for_columns`] picks the form.
+    /// first text, then date, then number, then any column a bar can take.
+    /// Y is the measure (the first currency column, else the last number
+    /// column not named like an id), except under a number X, which gets a
+    /// histogram. Then [`ChartSpec::for_columns`] picks the form.
     pub fn suggest(columns: &[Column], selected: Option<&str>) -> Self {
+        let bar = |c: &&Column| ChartKind::Bar.fits_x(c);
         let first = |kinds: &[ColumnKind]| columns.iter().find(|c| kinds.contains(&c.kind));
         let x = selected
             .and_then(|name| columns.iter().find(|c| c.name == name))
-            .filter(|c| c.kind != ColumnKind::Other)
+            .filter(bar)
             .or_else(|| first(&[ColumnKind::Text, ColumnKind::Boolean]))
             .or_else(|| first(&[ColumnKind::Temporal]))
-            .or_else(|| first(&[ColumnKind::Number]));
+            .or_else(|| first(&[ColumnKind::Number]))
+            .or_else(|| columns.iter().find(bar));
         let Some(x) = x else {
             return Self::default();
         };
         let y = match x.kind {
-            ColumnKind::Number => None,
+            ColumnKind::Number if !is_list(&x.sql_type) => None,
             _ => measure(columns, &x.name),
         };
         Self::for_columns(x, y)
@@ -298,13 +310,26 @@ impl ChartSpec {
     }
 }
 
+/// Date or time column `x` in SQL, in UTC, for a date axis. A time in
+/// nanoseconds is floored to its microsecond, where a cast would round
+/// 1969-12-31 23:59:59.999999999 up into 1970; its infinities become NULL.
+/// Either way, callers keep only the times `isfinite` passes.
+fn axis_time(x: &Column) -> String {
+    if x.sql_type.to_ascii_uppercase().ends_with("_NS") {
+        let ns = format!("epoch_ns({})", quote_ident(&x.name));
+        format!("make_timestamp({ns} // 1000 - CAST({ns} % 1000 < 0 AS BIGINT))")
+    } else {
+        plain_time(x)
+    }
+}
+
 /// The column a chart most likely measures: the first currency column,
 /// else the last number column not named like an id. Never `except`.
 fn measure<'a>(columns: &'a [Column], except: &str) -> Option<&'a Column> {
     let numbers = || {
         columns
             .iter()
-            .filter(move |c| c.kind == ColumnKind::Number && c.name != except)
+            .filter(move |c| ChartKind::Bar.fits_y(c) && c.name != except)
     };
     numbers()
         .find(|c| matches!(c.format, Some(NumberFormat::Currency { .. })))
@@ -574,29 +599,21 @@ impl Dataset {
     /// Y.` or `No rows to chart.`
     pub fn chart(&self, frame: &Frame, spec: &ChartSpec) -> Result<Chart> {
         let conn = self.connection()?;
-        let handle = conn.interrupt_handle();
-        if let Some(previous) = self.chart_interrupt.lock().unwrap().replace(handle.clone()) {
-            previous.interrupt();
-        }
         let run = Run {
+            latest: Latest::start(&self.chart_interrupt, &conn),
             conn,
-            handle,
-            slot: &self.chart_interrupt,
             frame,
             spec,
         };
-        let chart = run.chart();
-        run.live()?;
-        chart
+        run.latest.finish(run.chart())
     }
 }
 
-/// One [`Dataset::chart`] call: its connection, and the slot that says
-/// whether a newer call has replaced it.
+/// One [`Dataset::chart`] call: its connection, and whether a newer call
+/// has replaced it.
 struct Run<'a> {
     conn: Connection,
-    handle: Arc<InterruptHandle>,
-    slot: &'a Mutex<Option<Arc<InterruptHandle>>>,
+    latest: Latest<'a>,
     frame: &'a Frame,
     spec: &'a ChartSpec,
 }
@@ -637,24 +654,15 @@ struct GroupBy<'a> {
 }
 
 impl Run<'_> {
-    /// Fails with [`Cancelled`] once a newer chart has started.
-    fn live(&self) -> Result<()> {
-        if is_current(self.slot, &self.handle) {
-            Ok(())
-        } else {
-            Err(Cancelled.into())
-        }
-    }
-
     fn rows<T>(&self, sql: &str, f: impl FnMut(&Row) -> duckdb::Result<T>) -> Result<Vec<T>> {
-        self.live()?;
+        self.latest.check()?;
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], f)?;
         Ok(rows.collect::<duckdb::Result<_>>()?)
     }
 
     fn row<T>(&self, sql: &str, f: impl FnOnce(&Row) -> duckdb::Result<T>) -> Result<T> {
-        self.live()?;
+        self.latest.check()?;
         Ok(self.conn.query_row(sql, [], f)?)
     }
 
@@ -700,7 +708,7 @@ impl Run<'_> {
             .iter()
             .map(|name| self.column(name))
             .collect::<Result<Vec<_>>>()?;
-        if ys.iter().any(|c| c.kind != ColumnKind::Number)
+        if ys.iter().any(|c| !self.spec.kind.fits_y(c))
             || (self.spec.kind == ChartKind::Scatter && ys.is_empty())
         {
             bail!("Pick a number column for Y.");
@@ -841,11 +849,20 @@ impl Run<'_> {
         let col = quote_ident(&x.name);
         // Each bucket: its key in the query, where it sits on X, its label.
         let (key, filter, buckets, shape, x_scale) = if x.kind == ColumnKind::Temporal {
+            let time = format!("CAST({} AS TIMESTAMP)", axis_time(x));
+            // The bounds only say which days to bucket, so each is cut to
+            // its day first: whole days are exact as doubles, where a time
+            // far from 1970 could round across midnight.
+            let bound = |f: &str| {
+                format!(
+                    "CAST(epoch(date_trunc('day', {f}({time}) FILTER (isfinite({time})))) AS DOUBLE)"
+                )
+            };
             let (lo, hi): (Option<f64>, Option<f64>) = self.row(
                 &format!(
-                    "SELECT CAST(epoch(min(CAST({col} AS TIMESTAMP))) AS DOUBLE),
-                            CAST(epoch(max(CAST({col} AS TIMESTAMP))) AS DOUBLE)
-                     FROM {}",
+                    "SELECT {}, {} FROM {}",
+                    bound("min"),
+                    bound("max"),
                     self.relation()
                 ),
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -863,10 +880,10 @@ impl Run<'_> {
                 .collect();
             (
                 format!(
-                    "CAST(epoch(date_trunc('{}', CAST({col} AS TIMESTAMP))) AS DOUBLE)",
+                    "CAST(epoch(date_trunc('{}', {time})) AS DOUBLE)",
                     unit.name()
                 ),
-                format!(" WHERE {col} IS NOT NULL"),
+                format!(" WHERE isfinite({time})"),
                 buckets,
                 Shape::LineDates(unit),
                 Scale::Date(unit),
@@ -1150,7 +1167,7 @@ impl Run<'_> {
             number_bins(lo, hi, HISTOGRAM_BINS)
         };
         let end = start + width * bins as f64;
-        self.live()?;
+        self.latest.check()?;
         let counts = profile::histogram(
             &self.conn,
             self.relation(),
@@ -1822,11 +1839,9 @@ impl Readable {
         };
         let color: Vec<String> = self.color.iter().map(|c| quote_ident(c)).collect();
         let grouped = |key: String| [vec![key], color.clone(), values.clone()].concat();
+        let column = self.columns.iter().find(|c| c.name == self.x);
         // Bins as the chart makes them: X as a finite double, past the last bin's end in it.
-        let numeric = self
-            .columns
-            .iter()
-            .find(|c| c.name == self.x)
+        let numeric = column
             .and_then(profile::numeric)
             .unwrap_or_else(|| format!("CAST({x} AS DOUBLE)"));
         let finite = format!("isfinite({numeric})");
@@ -1850,9 +1865,10 @@ impl Readable {
                 (grouped(x.clone()), true, order, None)
             }
             Shape::LineDates(unit) => {
-                conditions.push(format!("{x} IS NOT NULL"));
+                let time = column.map_or_else(|| x.clone(), axis_time);
+                conditions.push(format!("isfinite({time})"));
                 let key = format!(
-                    "date_trunc('{}', {x}) AS {}",
+                    "date_trunc('{}', {time}) AS {}",
                     unit.name(),
                     quote_ident(unit.name())
                 );

@@ -201,11 +201,84 @@ impl Choices {
     }
 }
 
-/// SUMMARIZE + sketches for one frame, shared with the header and stats panel.
+/// SUMMARIZE + sketches for one view, shared with the header and stats panel.
 struct Profile {
-    frame_id: u64,
+    key: ProfileKey,
     summaries: Arc<Vec<ColumnSummary>>,
     sketches: Arc<Vec<Distribution>>,
+}
+
+/// Which rows a view holds, which is all its profile depends on: sorting
+/// keeps the key, so the headers and the Stats panel keep their numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileKey {
+    /// The id of the frame the view derives from: the file or a SQL result.
+    base: u64,
+    /// The [`Document::data_epoch`] the rows were read in.
+    epoch: u64,
+    filters: Vec<Filter>,
+    search: String,
+}
+
+impl ProfileKey {
+    /// The key of the view `spec` makes of the frame with id `base`, read
+    /// in `epoch`.
+    fn new(base: u64, epoch: u64, spec: &ViewSpec) -> Self {
+        Self {
+            base,
+            epoch,
+            filters: spec.filters.clone(),
+            search: spec.search.trim().to_string(),
+        }
+    }
+}
+
+/// Whether SQL that ended with `outcome` moves [`Document::data_epoch`]:
+/// only for the part it was started in (`opened_in`, still `open_now`), and
+/// only if it may have written rows. That is a statement with no result set
+/// (`Ok(Done)`), or a failed or cancelled batch, which may have run some of
+/// its statements first. A `;` inside a string literal reads as a batch,
+/// which only costs a re-profile. A single SELECT that returned rows or
+/// failed changed nothing, since DuckDB runs each statement atomically.
+fn sql_moves_epoch(
+    outcome: &anyhow::Result<SqlOutcome>,
+    sql: &str,
+    opened_in: u64,
+    open_now: u64,
+) -> bool {
+    let batch = || {
+        sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+            .contains(';')
+    };
+    opened_in == open_now
+        && match outcome {
+            Ok(SqlOutcome::Done) => true,
+            Ok(SqlOutcome::Rows(_)) => false,
+            Err(_) => batch(),
+        }
+}
+
+/// What a view change needs to know of SQL: how many runs have started, how
+/// many haven't landed, and the [`Document::data_epoch`]. See [`SqlMark::overlaps`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SqlMark {
+    started: u64,
+    running: usize,
+    epoch: u64,
+}
+
+impl SqlMark {
+    /// Whether SQL may have changed rows while a view change ran, from the
+    /// mark taken as it began (`self`) to the one where it lands (`now`):
+    /// SQL was running at either end, started in between, or moved the
+    /// epoch. Such a view gets a fresh key, so it profiles anew rather
+    /// than reuse a profile cached for rows that may have changed.
+    fn overlaps(self, now: SqlMark) -> bool {
+        self.running > 0
+            || now.running > 0
+            || now.started != self.started
+            || now.epoch != self.epoch
+    }
 }
 
 pub struct Document {
@@ -221,6 +294,8 @@ pub struct Document {
     query_sql: Option<String>,
     /// The frame on screen: the base, a sorted/filtered copy, or a query result.
     view: Option<Frame>,
+    /// Which rows `view` holds.
+    view_key: Option<ProfileKey>,
     source: Source,
     spec: ViewSpec,
     load: Load,
@@ -241,10 +316,27 @@ pub struct Document {
     /// Separate from `apply_generation`, so sorting or filtering while SQL runs
     /// doesn't drop the query's result and leave its panel stuck on "Running".
     query_generation: u64,
+    /// SQL runs started, and those whose outcome hasn't landed; see [`SqlMark`].
+    sql_started: u64,
+    sql_running: usize,
     open_generation: u64,
     /// Bumped per request to read values another way.
     values_generation: u64,
     profile: Option<Profile>,
+    /// The profile being computed, so a view isn't profiled twice at once.
+    profiling: Option<ProfileKey>,
+    /// Bumped per profile request; results for an older one are dropped.
+    profile_generation: u64,
+    /// Part of every [`ProfileKey`], so a cached profile isn't reused after
+    /// rows may have changed under unchanged frame ids. Moves when a part is
+    /// opened and when SQL that may have written ends (see
+    /// [`sql_moves_epoch`]), e.g. a `DELETE` on the app's own copy of the
+    /// file (`_data`) or on a SQL result's table (`_query_*`). Moving it
+    /// re-reads and re-profiles nothing: the grid and stats on screen stay
+    /// as they were and refresh on the next sort, filter or search, as
+    /// before profiles were kept. A Parquet file replaced on disk changes
+    /// rows without moving it; reopening the file does.
+    data_epoch: u64,
     selected_column: Option<usize>,
     /// Where the open column menu is anchored, if one is open.
     header_menu: Option<Point<Pixels>>,
@@ -341,6 +433,7 @@ impl Document {
             query_frame: None,
             query_sql: None,
             view: None,
+            view_key: None,
             source: Source::File,
             spec: ViewSpec::default(),
             load: Load::Done,
@@ -354,9 +447,14 @@ impl Document {
             busy: Busy::Idle,
             apply_generation: 0,
             query_generation: 0,
+            sql_started: 0,
+            sql_running: 0,
             open_generation: 0,
             values_generation: 0,
             profile: None,
+            profiling: None,
+            profile_generation: 0,
+            data_epoch: 0,
             selected_column: None,
             header_menu: None,
             pending_menu: None,
@@ -394,16 +492,20 @@ impl Document {
         if let Some(old) = self.dataset.take() {
             old.cancel_load();
             old.cancel_query();
+            old.cancel_profile();
+            old.cancel_distribution();
         }
         self.sql
             .update(cx, |panel, cx| panel.set_status(QueryStatus::Idle, cx));
         self.state = DocState::Opening;
         self.base = None;
         self.view = None;
+        self.view_key = None;
         self.query_frame = None;
         self.source = Source::File;
         self.reset_spec();
         self.profile = None;
+        self.profiling = None;
         self.load = Load::Done;
         self.selected_column = None;
         self.part = part;
@@ -411,9 +513,11 @@ impl Document {
         self.notes_at = None;
         self.details_at = None;
         self.busy = Busy::Idle;
-        // Results from the old dataset's filters or queries must not land here.
+        // Results from the old dataset's filters, queries or profiles must not land here.
         self.apply_generation += 1;
         self.query_generation += 1;
+        self.profile_generation += 1;
+        self.data_epoch += 1;
         self.open_generation += 1;
         let generation = self.open_generation;
         self.table.update(cx, |table, cx| {
@@ -452,11 +556,17 @@ impl Document {
                         this.state = DocState::Ready;
                         this.dataset = Some(dataset.clone());
                         this.base = Some(frame.clone());
-                        this.show_frame(frame, cx);
-                        if dataset.is_loaded() {
+                        let key = ProfileKey::new(frame.id, this.data_epoch, &ViewSpec::default());
+                        this.show_frame(frame, key, cx);
+                        // A search typed while opening is applied once
+                        // every row is in: now, or by `show_base` after
+                        // the load, since the reader may yet fail on a row.
+                        if !dataset.is_loaded() {
+                            this.start_load(cx);
+                        } else if this.spec.is_empty() {
                             this.profile_view(cx);
                         } else {
-                            this.start_load(cx);
+                            this.apply(Busy::Searching, cx);
                         }
                     }
                     Err(err) => this.state = DocState::Failed(format!("{err:#}")),
@@ -527,15 +637,18 @@ impl Document {
         .detach();
     }
 
-    /// Makes `frame` the whole file and shows it with the sort, filters and
-    /// search re-applied. A SQL result on screen stays ("Back to file" shows
-    /// the new frame); it just gets the stats it couldn't compute while loading.
+    /// Makes `frame` the whole file, once the load or a "Read as" lands, and
+    /// shows it with the sort, filters and search re-applied. A SQL result on
+    /// screen stays ("Back to file" shows the new frame); it is profiled if it
+    /// wasn't yet, as while loading. SQL never calls this: rows it writes into
+    /// the app's copy show on the next view change (see `data_epoch`).
     fn show_base(&mut self, frame: Frame, cx: &mut Context<Self>) {
         self.base = Some(frame.clone());
         if self.source == Source::Query {
             self.profile_view(cx);
         } else if self.spec.is_empty() {
-            self.show_frame(frame, cx);
+            let key = ProfileKey::new(frame.id, self.data_epoch, &self.spec);
+            self.show_frame(frame, key, cx);
             self.profile_view(cx);
         } else {
             self.apply(Busy::Filtering, cx);
@@ -632,12 +745,14 @@ impl Document {
         cx.notify();
     }
 
-    /// Switches the grid to `frame`, keeping column widths when the columns match.
-    fn show_frame(&mut self, frame: Frame, cx: &mut Context<Self>) {
+    /// Switches the grid to `frame`, which holds the rows `key` says,
+    /// keeping column widths when the columns match.
+    fn show_frame(&mut self, frame: Frame, key: ProfileKey, cx: &mut Context<Self>) {
         let Some(dataset) = self.dataset.clone() else {
             return;
         };
         self.view = Some(frame.clone());
+        self.view_key = Some(key);
         let sort = self.spec.sort.clone();
         let filtered: Vec<String> = self.spec.filters.iter().map(|f| f.column.clone()).collect();
         let empty_message = if !self.spec.is_empty() {
@@ -670,45 +785,65 @@ impl Document {
         cx.notify();
     }
 
-    /// Computes the summary and sketches for the view frame in the background.
+    /// Computes the summary and sketches for the view frame in the
+    /// background, unless the view's rows are profiled or being profiled
+    /// already. A newer request interrupts an older one still running.
     fn profile_view(&mut self, cx: &mut Context<Self>) {
-        let (Some(dataset), Some(frame)) = (self.dataset.clone(), self.view.clone()) else {
+        let (Some(dataset), Some(frame), Some(key)) = (
+            self.dataset.clone(),
+            self.view.clone(),
+            self.view_key.clone(),
+        ) else {
             return;
         };
-        if !dataset.is_loaded() {
+        if !dataset.is_loaded() || self.profiling.as_ref() == Some(&key) {
             return;
         }
-        if self
-            .profile
-            .as_ref()
-            .is_some_and(|p| p.frame_id == frame.id)
-        {
+        if self.current_profile().is_some() {
+            // Back to the profiled rows: what is running is for rows gone.
+            if self.profiling.take().is_some() {
+                self.profile_generation += 1;
+                dataset.cancel_profile();
+            }
             return;
         }
-        let frame_id = frame.id;
+        self.profiling = Some(key.clone());
+        self.profile_generation += 1;
+        let generation = self.profile_generation;
+        // Taken now, so a worker that starts after a newer request (or the
+        // cancel above) never runs.
+        let ticket = dataset.profile_ticket();
         cx.spawn(async move |this, cx| {
             let (summaries, sketches) = {
                 let (d1, f1) = (dataset.clone(), frame.clone());
                 let (d2, f2) = (dataset, frame);
                 futures::join!(
-                    cx.background_spawn(async move { d1.summarize(&f1) }),
-                    cx.background_spawn(async move { d2.sketches(&f2) })
+                    cx.background_spawn(async move { d1.summarize_with(ticket, &f1) }),
+                    cx.background_spawn(async move { d2.sketches_with(ticket, &f2) })
                 )
             };
             let _ = this.update(cx, |this, cx| {
-                if this.view.as_ref().map(|f| f.id) != Some(frame_id) {
+                // An older request's result, even its cancellation, means nothing now.
+                if this.profile_generation != generation {
+                    return;
+                }
+                this.profiling = None;
+                if this.view_key.as_ref() != Some(&key) {
                     return;
                 }
                 match (summaries, sketches) {
                     (Ok(summaries), Ok(sketches)) => {
                         this.profile = Some(Profile {
-                            frame_id,
+                            key,
                             summaries: Arc::new(summaries),
                             sketches: Arc::new(sketches),
                         });
                         this.sync_header_profile(cx);
                         this.refresh_stats(cx);
                     }
+                    // Only a newer request or a cancel stops one, and both
+                    // moved the generation on.
+                    (Err(err), _) | (_, Err(err)) if err.is::<Cancelled>() => {}
                     (Err(err), _) | (_, Err(err)) => {
                         eprintln!("profiling failed: {err:#}");
                     }
@@ -719,14 +854,16 @@ impl Document {
         .detach();
     }
 
+    /// The profile, if it is for the rows on screen.
+    fn current_profile(&self) -> Option<&Profile> {
+        self.profile
+            .as_ref()
+            .filter(|p| Some(&p.key) == self.view_key.as_ref())
+    }
+
     /// Pushes the profile for the current view into the grid headers.
     fn sync_header_profile(&mut self, cx: &mut Context<Self>) {
-        let view_id = self.view.as_ref().map(|f| f.id);
-        let Some(profile) = self
-            .profile
-            .as_ref()
-            .filter(|p| Some(p.frame_id) == view_id)
-        else {
+        let Some(profile) = self.current_profile() else {
             return;
         };
         let (summaries, sketches) = (profile.summaries.clone(), profile.sketches.clone());
@@ -739,10 +876,7 @@ impl Document {
     }
 
     fn summary_for(&self, column: &Column) -> Option<ColumnSummary> {
-        let view_id = self.view.as_ref().map(|f| f.id);
-        self.profile
-            .as_ref()
-            .filter(|p| Some(p.frame_id) == view_id)?
+        self.current_profile()?
             .summaries
             .iter()
             .find(|s| s.name == column.name)
@@ -750,13 +884,7 @@ impl Document {
     }
 
     fn sketch_for(&self, col: usize) -> Option<Distribution> {
-        let view_id = self.view.as_ref().map(|f| f.id);
-        self.profile
-            .as_ref()
-            .filter(|p| Some(p.frame_id) == view_id)?
-            .sketches
-            .get(col)
-            .cloned()
+        self.current_profile()?.sketches.get(col).cloned()
     }
 
     // ----- sort, filter, search --------------------------------------------------
@@ -776,17 +904,24 @@ impl Document {
         self.apply_generation += 1;
         let generation = self.apply_generation;
         self.sync_spec_to_grid(cx);
-        if self.spec.is_empty() {
+        // SQL running now, or starting before the view lands, may change
+        // the rows under it; see `landed_key`.
+        let began = self.sql_mark();
+        let spec = self.spec.clone();
+        if spec.is_empty() {
             self.busy = Busy::Idle;
-            self.show_frame(source, cx);
+            let key = self.landed_key(source.id, began, &spec);
+            self.show_frame(source, key, cx);
             self.profile_view(cx);
             return;
         }
         self.busy = busy;
-        let spec = self.spec.clone();
         cx.spawn(async move |this, cx| {
             let applied = cx
-                .background_spawn(async move { dataset.apply(&source, &spec) })
+                .background_spawn({
+                    let (source, spec) = (source.clone(), spec.clone());
+                    async move { dataset.apply(&source, &spec) }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.apply_generation != generation {
@@ -795,7 +930,8 @@ impl Document {
                 this.busy = Busy::Idle;
                 match applied {
                     Ok(frame) => {
-                        this.show_frame(frame, cx);
+                        let key = this.landed_key(source.id, began, &spec);
+                        this.show_frame(frame, key, cx);
                         this.profile_view(cx);
                     }
                     // Only an older worker racing ahead can cancel the newest request.
@@ -807,6 +943,24 @@ impl Document {
         })
         .detach();
         cx.notify();
+    }
+
+    fn sql_mark(&self) -> SqlMark {
+        SqlMark {
+            started: self.sql_started,
+            running: self.sql_running,
+            epoch: self.data_epoch,
+        }
+    }
+
+    /// The key of a view of the frame with id `base`, landing now for a
+    /// change that `began` at that mark: under a fresh epoch if SQL
+    /// overlapped it (see [`SqlMark::overlaps`]).
+    fn landed_key(&mut self, base: u64, began: SqlMark, spec: &ViewSpec) -> ProfileKey {
+        if began.overlaps(self.sql_mark()) {
+            self.data_epoch += 1;
+        }
+        ProfileKey::new(base, self.data_epoch, spec)
     }
 
     /// Shows the pending sort and filter state in the headers right away,
@@ -1100,7 +1254,11 @@ impl Document {
         if !self.show_stats {
             return;
         }
-        let (Some(dataset), Some(frame)) = (self.dataset.clone(), self.view.clone()) else {
+        let (Some(dataset), Some(frame), Some(key)) = (
+            self.dataset.clone(),
+            self.view.clone(),
+            self.view_key.clone(),
+        ) else {
             return;
         };
         let Some(column) = self
@@ -1115,10 +1273,10 @@ impl Document {
         }
         let summary = self.summary_for(&column);
         self.stats.update(cx, |stats, cx| {
-            if stats.column() == Some(&column) && stats.frame_id() == Some(frame.id) {
+            if stats.column() == Some(&column) && stats.key() == Some(&key) {
                 stats.set_summary(summary, cx);
             } else {
-                stats.show(dataset, frame, column, summary, cx);
+                stats.show(dataset, frame, key, column, summary, cx);
             }
         });
     }
@@ -1249,15 +1407,24 @@ impl Document {
         self.busy = Busy::Querying;
         self.query_generation += 1;
         let generation = self.query_generation;
+        self.sql_started += 1;
+        self.sql_running += 1;
         // Taken now, on the UI thread, so a late-starting older worker can't
         // interrupt this query (see `Dataset::query_with`).
         let ticket = dataset.query_ticket();
         let sql_text = sql.clone();
+        let opened_in = self.open_generation;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { dataset.query_with(ticket, &sql) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.sql_running -= 1;
+                // Nothing is re-read or re-profiled here; the next view
+                // change computes a key under the new epoch.
+                if sql_moves_epoch(&outcome, &sql_text, opened_in, this.open_generation) {
+                    this.data_epoch += 1;
+                }
                 if this.query_generation != generation {
                     return;
                 }
@@ -1272,7 +1439,8 @@ impl Document {
                         this.query_frame = Some(frame.clone());
                         this.query_sql = Some(sql_text);
                         this.selected_column = None;
-                        this.show_frame(frame, cx);
+                        let key = ProfileKey::new(frame.id, this.data_epoch, &this.spec);
+                        this.show_frame(frame, key, cx);
                         this.profile_view(cx);
                         QueryStatus::Rows(rows)
                     }
@@ -1298,13 +1466,15 @@ impl Document {
         self.selected_column = None;
         self.busy = Busy::Idle;
         self.apply_generation += 1;
-        // Going back to the file abandons a query that is still running.
+        // Going back to the file abandons a query that is still running,
+        // which may yet have written rows.
         self.query_generation += 1;
         if let Some(dataset) = &self.dataset {
             dataset.cancel_query();
         }
         if let Some(base) = self.base.clone() {
-            self.show_frame(base, cx);
+            let key = self.landed_key(base.id, self.sql_mark(), &ViewSpec::default());
+            self.show_frame(base, key, cx);
             self.profile_view(cx);
         }
         self.sql
@@ -2356,7 +2526,7 @@ impl Document {
             return Some(self.busy.label());
         }
         let loaded = self.dataset.as_ref().is_some_and(|d| d.is_loaded());
-        if loaded && self.profile.as_ref().map(|p| p.frame_id) != self.view.as_ref().map(|f| f.id) {
+        if loaded && self.view_key.is_some() && self.current_profile().is_none() {
             return Some("profiling the columns");
         }
         if !self.table.read(cx).delegate().visible_rows_loaded() {
@@ -2514,6 +2684,8 @@ impl Drop for Document {
         if let Some(dataset) = &self.dataset {
             dataset.cancel_load();
             dataset.cancel_query();
+            dataset.cancel_profile();
+            dataset.cancel_distribution();
         }
     }
 }
@@ -2638,11 +2810,103 @@ impl Render for Document {
 #[cfg(test)]
 mod tests {
     use da_core::{
-        Conversion, Decimal, Delimiter, Encoding, FilterOp, Guessed, ImportPlan, NumberFormat,
-        ReadAs, Rows,
+        Conversion, Decimal, Delimiter, Encoding, Filter, FilterOp, Guessed, ImportPlan,
+        NumberFormat, ReadAs, Rows, SortKey, SqlOutcome, ViewSpec,
     };
 
-    use super::{Choices, Reading, describe_filter, strip_text};
+    use super::{
+        Choices, ProfileKey, Reading, SqlMark, describe_filter, sql_moves_epoch, strip_text,
+    };
+
+    #[test]
+    fn a_profile_is_kept_across_sorts_only() {
+        let spec = ViewSpec {
+            filters: vec![Filter {
+                column: "a".into(),
+                op: FilterOp::IsNull,
+            }],
+            search: "x".into(),
+            ..ViewSpec::default()
+        };
+        let key = ProfileKey::new(1, 0, &spec);
+        let sorted = ViewSpec {
+            sort: vec![SortKey {
+                column: "a".into(),
+                descending: true,
+            }],
+            ..spec.clone()
+        };
+        assert_eq!(ProfileKey::new(1, 0, &sorted), key);
+        let padded = ViewSpec {
+            search: " x ".into(),
+            ..spec.clone()
+        };
+        assert_eq!(ProfileKey::new(1, 0, &padded), key);
+
+        assert_ne!(ProfileKey::new(2, 0, &spec), key);
+        assert_ne!(ProfileKey::new(1, 1, &spec), key);
+        let unfiltered = ViewSpec {
+            filters: Vec::new(),
+            ..spec.clone()
+        };
+        assert_ne!(ProfileKey::new(1, 0, &unfiltered), key);
+        let searched = ViewSpec {
+            search: "xy".into(),
+            ..spec
+        };
+        assert_ne!(ProfileKey::new(1, 0, &searched), key);
+    }
+
+    #[test]
+    fn only_sql_that_may_have_written_moves_the_epoch() {
+        let failed = || Err(anyhow::anyhow!("no such column"));
+        assert!(sql_moves_epoch(
+            &Ok(SqlOutcome::Done),
+            "DELETE FROM _data",
+            3,
+            3
+        ));
+        // A typo or a stopped single SELECT changed nothing; nor did a trailing `;`.
+        assert!(!sql_moves_epoch(
+            &failed(),
+            "SELECT nope FROM _data;  ",
+            3,
+            3
+        ));
+        // A batch may have run its first statements before the error.
+        assert!(sql_moves_epoch(
+            &failed(),
+            "DELETE FROM _data; SELECT nope",
+            3,
+            3
+        ));
+        // A query from a part that is no longer open says nothing about this one.
+        assert!(!sql_moves_epoch(
+            &Ok(SqlOutcome::Done),
+            "DELETE FROM _data",
+            2,
+            3
+        ));
+    }
+
+    #[test]
+    fn a_view_change_overlapping_sql_gets_a_fresh_key() {
+        let idle = SqlMark {
+            started: 4,
+            running: 0,
+            epoch: 2,
+        };
+        // An ordinary sort or filter, no SQL near it: the cached profile holds.
+        assert!(!idle.overlaps(idle));
+        // SQL running as the change began, or still running as it lands.
+        let running = SqlMark { running: 1, ..idle };
+        assert!(running.overlaps(idle));
+        assert!(idle.overlaps(running));
+        // SQL that started and ended in between, even a plain SELECT.
+        assert!(idle.overlaps(SqlMark { started: 5, ..idle }));
+        // SQL that moved the epoch in between.
+        assert!(idle.overlaps(SqlMark { epoch: 3, ..idle }));
+    }
 
     #[test]
     fn the_strip_says_when_the_import_was_adjusted() {

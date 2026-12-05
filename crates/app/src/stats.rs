@@ -4,13 +4,14 @@
 use std::sync::Arc;
 
 use da_core::{
-    Bin, Column, ColumnKind, ColumnSummary, Dataset, Distribution, Filter, FilterOp, Frame,
-    tidy_number,
+    Bin, Cancelled, Column, ColumnKind, ColumnSummary, Dataset, Distribution, Filter, FilterOp,
+    Frame, tidy_number,
 };
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::document::ProfileKey;
 use crate::format::{formatted, group_digits, percent, type_label};
 use crate::theme::{self, kind_icon, tabular};
 
@@ -26,8 +27,9 @@ pub enum StatsEvent {
 
 pub struct StatsPanel {
     column: Option<Column>,
-    /// The frame the distribution was computed for.
-    frame_id: Option<u64>,
+    /// The rows the distribution was computed for; a sorted view has the
+    /// same rows, so sorting doesn't recompute it.
+    key: Option<ProfileKey>,
     summary: Option<ColumnSummary>,
     distribution: Option<Distribution>,
     error: Option<String>,
@@ -42,7 +44,7 @@ impl StatsPanel {
     pub fn new() -> Self {
         Self {
             column: None,
-            frame_id: None,
+            key: None,
             summary: None,
             distribution: None,
             error: None,
@@ -57,8 +59,8 @@ impl StatsPanel {
         self.column.as_ref()
     }
 
-    pub fn frame_id(&self) -> Option<u64> {
-        self.frame_id
+    pub fn key(&self) -> Option<&ProfileKey> {
+        self.key.as_ref()
     }
 
     /// Whether a distribution is still being computed. For the screenshot harness.
@@ -67,18 +69,20 @@ impl StatsPanel {
         self.loading
     }
 
-    /// Shows `column` of `frame`, computing its distribution in the background.
+    /// Shows `column` of `frame`, which holds the rows `key` says,
+    /// computing its distribution in the background.
     pub fn show(
         &mut self,
         dataset: Arc<Dataset>,
         frame: Frame,
+        key: ProfileKey,
         column: Column,
         summary: Option<ColumnSummary>,
         cx: &mut Context<Self>,
     ) {
-        let same = self.column.as_ref() == Some(&column) && self.frame_id == Some(frame.id);
+        let same = self.column.as_ref() == Some(&column) && self.key.as_ref() == Some(&key);
         self.column = Some(column.clone());
-        self.frame_id = Some(frame.id);
+        self.key = Some(key);
         self.summary = summary;
         if !same {
             self.distribution = None;
@@ -88,19 +92,26 @@ impl StatsPanel {
         self.loading = true;
         self.generation += 1;
         let generation = self.generation;
+        // Taken now, on the UI thread, so an older column's worker that
+        // starts late can't interrupt this one (see `Dataset::distribution_with`).
+        let ticket = dataset.distribution_ticket();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { dataset.distribution(&frame, &column, BINS, TOP) })
+                .background_spawn(async move {
+                    dataset.distribution_with(ticket, &frame, &column, BINS, TOP)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.loading = false;
                 match result {
                     Ok(distribution) => this.distribution = Some(distribution),
+                    // Only a cancel stops the newest request: its dataset is closing.
+                    Err(err) if err.is::<Cancelled>() => {}
                     Err(err) => this.error = Some(err.to_string()),
                 }
+                this.loading = false;
                 cx.notify();
             });
         })
@@ -116,7 +127,7 @@ impl StatsPanel {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.column = None;
-        self.frame_id = None;
+        self.key = None;
         self.summary = None;
         self.distribution = None;
         self.generation += 1;

@@ -246,8 +246,8 @@ fn list_of_times_with_a_zone() {
 }
 
 /// A list keeps its element's kind, so it is offered as a bar chart's X and
-/// with range filters, but it is profiled as categories: its values can't
-/// be cast to a number or a time for a histogram.
+/// with range filters, but it is profiled and charted as categories: its
+/// values can't be cast to a number or a time for an axis.
 #[test]
 fn lists_keep_their_element_kind() {
     for (value, kind, middle) in [
@@ -268,11 +268,12 @@ fn lists_keep_their_element_kind() {
         assert_eq!(v.kind, kind, "{}", v.sql_type);
 
         assert!(ChartKind::Bar.fits_x(v), "{}", v.sql_type);
-        let spec = ChartSpec {
-            kind: ChartKind::Bar,
-            x: Some("v".into()),
-            ..ChartSpec::default()
-        };
+        for kind in [ChartKind::Line, ChartKind::Scatter, ChartKind::Histogram] {
+            assert!(!kind.fits_x(v), "{kind:?} {}", v.sql_type);
+        }
+        assert!(!ChartKind::Bar.fits_y(v), "{}", v.sql_type);
+        let spec = ChartSpec::suggest(&frame.columns, Some("v"));
+        assert_eq!(spec.kind, ChartKind::Bar, "{}", v.sql_type);
         let chart = dataset.chart(&frame, &spec).unwrap();
         // Three values and the empty one.
         assert_eq!(chart.series[0].points.len(), 4, "{}", v.sql_type);
@@ -301,6 +302,92 @@ fn lists_keep_their_element_kind() {
             Distribution::Categories { .. }
         ));
     }
+}
+
+/// A list of any element is a bar chart's X, chosen or suggested, but never
+/// a Y: a list Y given with it is dropped.
+#[test]
+fn lists_of_anything_are_bar_x() {
+    let written = write_parquet("i");
+    let (dataset, _) = open(&written);
+    for value in ["[n % 2, 1]", "['a', CAST(n % 2 AS VARCHAR)]"] {
+        let query = format!("SELECT {value} AS items FROM data");
+        let SqlOutcome::Rows(frame) = dataset.query(&query).unwrap() else {
+            panic!("no rows");
+        };
+        let items = &frame.columns[0];
+        assert!(ChartKind::Bar.fits_x(items), "{}", items.sql_type);
+        for kind in [ChartKind::Line, ChartKind::Scatter, ChartKind::Histogram] {
+            assert!(!kind.fits_x(items), "{kind:?} {}", items.sql_type);
+        }
+        // Chosen, and as the only column.
+        for selected in [Some("items"), None] {
+            let spec = ChartSpec::suggest(&frame.columns, selected);
+            assert_eq!(spec.x.as_deref(), Some("items"), "{}", items.sql_type);
+            assert_eq!(spec.kind, ChartKind::Bar, "{}", items.sql_type);
+            let chart = dataset.chart(&frame, &spec).unwrap();
+            assert_eq!(chart.series[0].points.len(), 2, "{}", items.sql_type);
+        }
+        assert_eq!(
+            ChartSpec::for_columns(items, Some(items)).y,
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// A line of times leaves out the infinities, and puts a time just before
+/// 1970 in nanoseconds on its own day, not the next one; so does Show SQL.
+#[test]
+fn line_charts_of_edge_times() {
+    let written = write_parquet("i");
+    let (dataset, _) = open(&written);
+    let line = |query: &str| {
+        let SqlOutcome::Rows(frame) = dataset.query(query).unwrap() else {
+            panic!("no rows");
+        };
+        let spec = ChartSpec {
+            kind: ChartKind::Line,
+            x: Some("t".into()),
+            ..ChartSpec::default()
+        };
+        let chart = dataset.chart(&frame, &spec).unwrap();
+        let points: Vec<(f64, f64)> = chart.series[0]
+            .points
+            .iter()
+            .filter_map(|p| Some((p.x, p.y?)))
+            .collect();
+        let SqlOutcome::Rows(shown) = dataset
+            .query(&chart.sql(&ViewSpec::default(), Some(query)))
+            .unwrap()
+        else {
+            panic!("no rows from Show SQL");
+        };
+        let first = dataset.fetch(&shown, 0, 1).unwrap().rows[0][0].clone();
+        (points, shown.rows, first.unwrap_or_default())
+    };
+
+    let (points, rows, _) = line(
+        "SELECT CAST(t AS TIMESTAMPTZ) AS t FROM \
+         (VALUES ('2024-01-01 10:00:00+00'), ('infinity'), ('-infinity')) v(t)",
+    );
+    assert_eq!(points.iter().map(|p| p.1).sum::<f64>(), 1.0);
+    assert_eq!(rows, Some(1));
+
+    let (points, _, first) = line(
+        "SELECT CAST(t AS TIMESTAMPTZ_NS) AS t FROM \
+         (VALUES ('1969-12-31 23:59:59.999999999+00'), ('1970-01-02 12:00:00+00')) v(t)",
+    );
+    assert_eq!(points.first(), Some(&(-86_400.0, 1.0)));
+    assert!(first.starts_with("1969-12-31"), "{first}");
+
+    // Far from 1970, a time as a double is off by more than a nanosecond.
+    let (points, _, first) = line(
+        "SELECT CAST(t AS TIMESTAMPTZ_NS) AS t FROM \
+         (VALUES ('1678-01-01 23:59:59.999999999+00'), ('1678-01-02 12:00:00+00')) v(t)",
+    );
+    assert_eq!(points.len(), 2, "{points:?}");
+    assert_eq!(points.iter().map(|p| p.1).sum::<f64>(), 2.0);
+    assert!(first.starts_with("1678-01-01"), "{first}");
 }
 
 /// Parquet export writes the UTC times the grid shows, without a zone.
@@ -389,4 +476,75 @@ fn memory_limit_lowers_the_default() {
     // Both are shown to one decimal, so they agree to within that.
     let ratio = bytes(&limit) / bytes(&default);
     assert!((0.7..=0.8).contains(&ratio), "{limit} of {default}");
+}
+
+/// A SQL result isn't opened like the file, so its times keep their zone.
+/// Profiling and charting them, and running a chart's Show SQL query, must
+/// still work without ICU, in micro- and nanoseconds.
+#[test]
+fn times_with_a_zone_from_sql() {
+    let written = write_parquet("i");
+    let (dataset, _) = open(&written);
+    for (cast, ty) in [
+        ("to_timestamp(n * 86400)", "TIMESTAMP WITH TIME ZONE"),
+        (
+            "CAST(make_timestamp_ns(n * 86400000000000) || '+00' AS TIMESTAMPTZ_NS)",
+            "TIMESTAMPTZ_NS",
+        ),
+    ] {
+        let query =
+            format!("SELECT n, CASE WHEN n % 7 = 3 THEN NULL ELSE {cast} END AS t FROM data");
+        let SqlOutcome::Rows(frame) = dataset.query(&query).unwrap() else {
+            panic!("no rows");
+        };
+        let t = &frame.columns[1];
+        assert_eq!(t.sql_type, ty);
+
+        assert_eq!(dataset.summarize(&frame).unwrap()[1].nulls, 7, "{ty}");
+        assert!(
+            matches!(
+                dataset.sketches(&frame).unwrap()[1],
+                Distribution::Histogram(_)
+            ),
+            "{ty}"
+        );
+        let Distribution::Histogram(bins) = dataset.distribution(&frame, t, 10, 5).unwrap() else {
+            panic!("{ty}: not a histogram");
+        };
+        assert_eq!(bins.iter().map(|b| b.count).sum::<u64>(), 43, "{ty}");
+        assert_eq!(
+            bins[0].first.as_deref(),
+            Some("1970-01-01 00:00:00+00"),
+            "{ty}"
+        );
+
+        // A bar counts the empty times too.
+        for (kind, rows) in [
+            (ChartKind::Line, 43.0),
+            (ChartKind::Histogram, 43.0),
+            (ChartKind::Bar, 50.0),
+        ] {
+            let spec = ChartSpec {
+                kind,
+                x: Some("t".into()),
+                ..ChartSpec::default()
+            };
+            let chart = dataset.chart(&frame, &spec);
+            let chart = chart.unwrap_or_else(|err| panic!("{ty} {kind:?}: {err:#}"));
+            let total: f64 = chart
+                .series
+                .iter()
+                .flat_map(|s| s.points.iter().filter_map(|p| p.y))
+                .sum();
+            assert_eq!(total, rows, "{ty} {kind:?}");
+            // Show SQL's query runs as well.
+            let sql = chart.sql(&ViewSpec::default(), Some(&query));
+            let rerun = dataset.query(&sql);
+            assert!(
+                rerun.is_ok(),
+                "{ty} {kind:?}: {sql}\n{:#}",
+                rerun.unwrap_err()
+            );
+        }
+    }
 }
