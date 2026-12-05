@@ -25,6 +25,7 @@ mod document;
 mod filter;
 mod format;
 mod grid;
+mod history;
 mod import;
 mod keymap;
 mod pages;
@@ -148,6 +149,9 @@ fn main() {
         cx.set_global(Windows::default());
         cx.set_global(MenuBars::default());
         cx.set_global(RecentStore::load(platform::data_dir().join("recent.json")));
+        cx.set_global(history::HistoryStore::load(
+            platform::data_dir().join("sql_history.json"),
+        ));
         #[cfg(target_os = "linux")]
         cx.background_spawn(async { platform::refresh_desktop_entry() })
             .detach();

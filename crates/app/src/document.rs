@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use da_core::{
     Cancelled, CellValue, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter,
@@ -33,6 +33,7 @@ use crate::chart::{self, ChartEvent, ChartPanel};
 use crate::filter::{FilterEditor, FilterEvent, MenuFor};
 use crate::format::{formatted, group_digits, percent, plural, type_label};
 use crate::grid::{GridDelegate, GridEvent, PREVIEW_ROWS};
+use crate::history::HistoryStore;
 use crate::import::{ImportEvent, ImportPanel, Reading};
 use crate::keymap;
 use crate::platform;
@@ -544,6 +545,9 @@ pub struct Document {
     sql_started: u64,
     sql_running: usize,
     open_generation: u64,
+    /// Bumped when a new whole-file frame shows `data` readable, so checks
+    /// of `data` taken before it can't put back the reopen notice.
+    data_checks: u64,
     /// Bumped per request to read values another way.
     values_generation: u64,
     profile: Option<Profile>,
@@ -690,6 +694,7 @@ impl Document {
             sql_started: 0,
             sql_running: 0,
             open_generation: 0,
+            data_checks: 0,
             values_generation: 0,
             profile: None,
             profiling: None,
@@ -735,8 +740,10 @@ impl Document {
             old.cancel_profile();
             old.cancel_distribution();
         }
-        self.sql
-            .update(cx, |panel, cx| panel.set_status(QueryStatus::Idle, cx));
+        self.sql.update(cx, |panel, cx| {
+            panel.set_status(QueryStatus::Idle, cx);
+            panel.set_data_dropped(false, cx);
+        });
         self.state = DocState::Opening;
         self.base = None;
         self.view = None;
@@ -926,8 +933,13 @@ impl Document {
     /// screen stays ("Back to file" shows the new frame); it is profiled if it
     /// wasn't yet, as while loading. SQL never calls this: rows it writes into
     /// the app's copy show on the next view change (see `data_epoch`).
+    /// Reading the frame means `data` is readable again, so the reopen
+    /// notice goes, along with any older check that would bring it back.
     fn show_base(&mut self, frame: Frame, cx: &mut Context<Self>) {
         self.base = Some(frame.clone());
+        self.data_checks += 1;
+        self.sql
+            .update(cx, |panel, cx| panel.set_data_dropped(false, cx));
         if self.source == Source::Query {
             self.profile_view(cx);
         } else if self.spec.is_empty() {
@@ -1691,7 +1703,15 @@ impl Document {
                 }
             }
             SqlEvent::ShowFile => self.show_file_data(&ShowFileData, cx),
+            SqlEvent::Reopen => self.open_part(self.part, cx),
         }
+    }
+
+    /// Tags a check of `data`: its result may set the reopen notice only
+    /// while the tag still matches, i.e. the file wasn't reopened and no
+    /// whole-file frame has shown `data` readable since.
+    fn data_check(&self) -> (u64, u64) {
+        (self.open_generation, self.data_checks)
     }
 
     fn run_query(&mut self, sql: String, cx: &mut Context<Self>) {
@@ -1705,14 +1725,22 @@ impl Document {
         let generation = self.query_generation;
         self.sql_started += 1;
         self.sql_running += 1;
+        let check = self.data_check();
         // Taken now, on the UI thread, so a late-starting older worker can't
         // interrupt this query (see `Dataset::query_with`).
         let ticket = dataset.query_ticket();
         let sql_text = sql.clone();
         let opened_in = self.open_generation;
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn(async move { dataset.query_with(ticket, &sql) })
+            let (outcome, elapsed, dropped) = cx
+                .background_spawn(async move {
+                    let started = Instant::now();
+                    let outcome = dataset.query_with(ticket, &sql);
+                    let elapsed = started.elapsed();
+                    // Whatever ran, `data` may be gone: offer to reopen, never
+                    // reopen for the user, who may have tables of their own.
+                    (outcome, elapsed, dataset.data_columns().is_err())
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.sql_running -= 1;
@@ -1721,10 +1749,19 @@ impl Document {
                 if sql_moves_epoch(&outcome, &sql_text, opened_in, this.open_generation) {
                     this.data_epoch += 1;
                 }
+                // Even a superseded query may have dropped `data`.
+                if this.data_check() == check {
+                    this.sql
+                        .update(cx, |panel, cx| panel.set_data_dropped(dropped, cx));
+                }
                 if this.query_generation != generation {
                     return;
                 }
                 this.busy = Busy::Idle;
+                // Tests and screenshots run without the app-wide history.
+                if outcome.is_ok() && cx.has_global::<HistoryStore>() {
+                    cx.global_mut::<HistoryStore>().push(&sql_text);
+                }
                 let status = match outcome {
                     Ok(SqlOutcome::Rows(frame)) => {
                         // The result replaces the grid, so pending sorts/filters are stale.
@@ -1738,9 +1775,9 @@ impl Document {
                         let key = ProfileKey::new(frame.id, this.data_epoch, &this.spec);
                         this.show_frame(frame, key, cx);
                         this.profile_view(cx);
-                        QueryStatus::Rows(rows)
+                        QueryStatus::Rows { rows, elapsed }
                     }
-                    Ok(SqlOutcome::Done) => QueryStatus::Done,
+                    Ok(SqlOutcome::Done) => QueryStatus::Done { elapsed },
                     Err(err) if err.is::<Cancelled>() => QueryStatus::Idle,
                     Err(err) => QueryStatus::Error(format!("{err:#}")),
                 };
@@ -3230,6 +3267,11 @@ impl Document {
     /// The chart panel, for steps that set its fields as a user would.
     pub(crate) fn chart_panel(&self) -> Entity<ChartPanel> {
         self.chart.clone()
+    }
+
+    /// The SQL drawer, for steps that use it as a user would.
+    pub(crate) fn sql_panel(&self) -> Entity<SqlPanel> {
+        self.sql.clone()
     }
 
     /// Runs `sql` from the SQL drawer, as Run does.

@@ -964,6 +964,12 @@ impl Dataset {
         self.notice.lock().unwrap().clone()
     }
 
+    /// What `data` reads as on a connection of the app's own: an error once
+    /// SQL has dropped it. A frame of the file can't be read after that.
+    pub fn data_columns(&self) -> Result<Vec<Column>> {
+        describe(&self.connection()?, "data")
+    }
+
     /// The whole file as a frame. Row count is `None` until it's loaded.
     pub fn frame(&self) -> Result<Frame> {
         let conn = self.connection()?;
@@ -1146,7 +1152,9 @@ impl Dataset {
     }
 
     /// Runs SQL where the file is the view `data`. Queries that return rows
-    /// become a frame you can page, sort and profile like the file itself.
+    /// become a frame you can page, sort and profile like the file itself,
+    /// as does one EXPLAIN's plan. Anything else runs as written. SQL can
+    /// drop `data`: check [`Dataset::data_columns`].
     pub fn query(&self, sql: &str) -> Result<SqlOutcome> {
         self.query_with(self.query_ticket(), sql)
     }
@@ -1175,17 +1183,14 @@ impl Dataset {
             conn.execute_batch(&format!("CREATE TABLE {table} AS SELECT * FROM ({sql}\n)"));
         let cancelled = || !latest.is_current();
         match as_table {
-            Ok(()) => {
-                let owner = self.scratch_table(&table);
-                Ok(SqlOutcome::Rows(Frame {
-                    id: self.next_id(),
-                    columns: describe(&conn, &table)?.into(),
-                    rows: Some(count(&conn, &table)?),
-                    relation: table,
-                    _table: Some(owner),
-                }))
-            }
+            Ok(()) => Ok(SqlOutcome::Rows(self.table_frame(&conn, table)?)),
             Err(_) if cancelled() => Err(Cancelled.into()),
+            // SQL can't read EXPLAIN as a subquery, so its rows are copied.
+            Err(_) if is_one_explain(sql) => match self.explain_into_table(&conn, sql) {
+                Ok(frame) => Ok(SqlOutcome::Rows(frame)),
+                Err(_) if cancelled() => Err(Cancelled.into()),
+                Err(err) => Err(err),
+            },
             // Not a SELECT (or a syntax error): run it as written so the user
             // sees DuckDB's own error for what they typed.
             Err(_) => match conn.execute_batch(sql) {
@@ -1194,6 +1199,47 @@ impl Dataset {
                 Err(err) => Err(err.into()),
             },
         }
+    }
+
+    /// Runs `sql`, one EXPLAIN, and copies its few rows of text into a new
+    /// scratch table read as a frame.
+    fn explain_into_table(&self, conn: &Connection, sql: &str) -> Result<Frame> {
+        let lines = {
+            // Preparing takes one statement only.
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next()? {
+                lines.push((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ));
+            }
+            lines
+        };
+        let table = format!("_query_{}", self.next_id());
+        conn.execute_batch(&format!(
+            "CREATE TABLE {table} (explain_key VARCHAR, explain_value VARCHAR)"
+        ))?;
+        let mut appender = conn.appender(&table)?;
+        for (key, value) in lines {
+            appender.append_row([key, value])?;
+        }
+        appender.flush()?;
+        drop(appender);
+        self.table_frame(conn, table)
+    }
+
+    /// A frame over `table`, a scratch table this dataset just made.
+    fn table_frame(&self, conn: &Connection, table: String) -> Result<Frame> {
+        let owner = self.scratch_table(&table);
+        Ok(Frame {
+            id: self.next_id(),
+            columns: describe(conn, &table)?.into(),
+            rows: Some(count(conn, &table)?),
+            relation: table,
+            _table: Some(owner),
+        })
     }
 
     /// Stops a running [`Dataset::query`]; it returns [`Cancelled`].
@@ -1367,6 +1413,14 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// lowers it. Half would be safer still, but on a 16 GB Mac it slowed sorting
 /// 30M rows by about a third.
 const MEMORY_LIMIT: &str = "60%";
+
+/// Whether `sql` is one EXPLAIN: it starts with the word and has no `;`.
+fn is_one_explain(sql: &str) -> bool {
+    sql.get(..7)
+        .is_some_and(|word| word.eq_ignore_ascii_case("explain"))
+        && !sql[7..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && !sql.contains(';')
+}
 
 /// Deletes scratch databases left by earlier runs that exited without cleaning
 /// up. Only removes `session-<pid>-*` folders whose process is gone.

@@ -15,7 +15,7 @@ A free, native app for macOS and Linux for opening and exploring data files: CSV
 - **Virtualized grid** that scrolls through tens of millions of rows. Column headers show type, null % and a mini distribution.
 - **Sort, filter, search.** Click headers to sort (shift-click for a secondary sort). Use column menus for filters and ⌘F to search every column.
 - **Stats panel** (⌘I): summary stats, a histogram or top values, and click-to-filter.
-- **SQL** (⌘E): the file is the table `data`, and results open in the same grid.
+- **SQL** (⌘E): the file is the table `data`, and results open in the same grid with their row count and run time. DESCRIBE, SHOW, SUMMARIZE and EXPLAIN show their output as rows, and History brings back past queries. Changes to `data` or `_data` touch only the app's working copy, not your file, and `COPY … TO` writes where you tell it. If `data` can't be read any more, the drawer offers to reopen the file, which starts a fresh SQL session.
 - **Chart panel** (⇧⌘C): bar, line, scatter or histogram of what the grid shows, picked from dropdowns, with click-to-filter.
 - On Linux every shortcut uses Ctrl where macOS uses ⌘ (Ctrl+F, Ctrl+I, Ctrl+E, Ctrl+Shift+C…), and the menus are in each window's title bar.
 - **Cell inspector.** Double-click a cell or press Space to see its whole value, with nested values and JSON indented. ⌘C copies a cell or row in full, however long.
