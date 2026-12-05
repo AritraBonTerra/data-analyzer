@@ -11,16 +11,21 @@ use anyhow::Result;
 
 use crate::layout::{self, Aside, Cell, GridKind, Layout, Table};
 
-/// One table the user can look at: a table on a sheet, a table in a CSV, or a
-/// sheet (or file) with no table found, which is read whole as before.
+/// One table the user can look at: a table on a sheet, a table in a CSV, a
+/// sheet (or file) with no table found, which is read whole as before, or a
+/// table or view in a DuckDB file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
     /// The table's caption, else its sheet's name (`Sheet · 2` when the sheet
-    /// has several), else `Table 1`, `Table 2` in a CSV.
+    /// has several), else `Table 1`, `Table 2` in a CSV. In a DuckDB file,
+    /// the table's name, after its schema unless that is `main`.
     pub label: String,
-    /// Data rows, without header and totals rows. `None` for files read
+    /// Data rows, without header and totals rows; for a DuckDB table, the
+    /// estimate DuckDB keeps. `None` for a DuckDB view and for files read
     /// without being scanned: Parquet, JSON, and large or compressed CSV.
     pub rows: Option<u64>,
+    /// Whether `rows` is an estimate (a DuckDB table's) rather than a count.
+    pub estimated: bool,
     /// Where it sits, like `B5:H45` or `lines 5 to 45`. `None` when not scanned.
     pub at: Option<String>,
 }
@@ -417,6 +422,22 @@ struct PartSource {
     table: Option<usize>,
 }
 
+/// The index of `part`, kept in range, or of the part with the most data
+/// rows; the first wins ties.
+fn pick(parts: &[Part], part: Option<usize>) -> usize {
+    let largest = || {
+        let mut best = 0;
+        for (i, part) in parts.iter().enumerate() {
+            if part.rows > parts[best].rows {
+                best = i;
+            }
+        }
+        best
+    };
+    part.unwrap_or_else(largest)
+        .min(parts.len().saturating_sub(1))
+}
+
 /// What to load for the open part.
 pub(crate) enum Load {
     /// Read the file or sheet as the app did before the finder.
@@ -449,6 +470,7 @@ impl Import {
             parts: vec![Part {
                 label: "Table 1".into(),
                 rows: None,
+                estimated: false,
                 at: None,
             }],
             part: 0,
@@ -459,6 +481,16 @@ impl Import {
             units: Vec::new(),
             scan: 0,
             cols: 0..=0,
+        }
+    }
+
+    /// For a file that lists its parts rather than having them found, like
+    /// the tables of a DuckDB file: opens `part`, or the one with the most rows.
+    pub fn listed(parts: Vec<Part>, part: Option<usize>) -> Self {
+        Self {
+            part: pick(&parts, part),
+            parts,
+            ..Self::unscanned()
         }
     }
 
@@ -473,18 +505,7 @@ impl Import {
         as_before: bool,
     ) -> (Self, Load) {
         let (parts, sources) = list_parts(scans);
-        let index = part
-            .unwrap_or_else(|| {
-                // The most data rows; the first wins ties.
-                let mut best = 0;
-                for (i, part) in parts.iter().enumerate() {
-                    if part.rows > parts[best].rows {
-                        best = i;
-                    }
-                }
-                best
-            })
-            .min(parts.len().saturating_sub(1));
+        let index = pick(&parts, part);
         let source = sources[index];
         let scan = &scans[source.scan];
         let detected = match source.table {
@@ -592,6 +613,7 @@ fn list_parts(scans: &[Scan]) -> (Vec<Part>, Vec<PartSource>) {
             parts.push(Part {
                 label: scan.sheet.clone().unwrap_or_else(|| "Table 1".into()),
                 rows: Some(scan.whole_rows as u64),
+                estimated: false,
                 at: whole.as_ref().map(|t| scan.at(t)),
             });
             sources.push(PartSource {
@@ -610,6 +632,7 @@ fn list_parts(scans: &[Scan]) -> (Vec<Part>, Vec<PartSource>) {
             parts.push(Part {
                 label,
                 rows: Some(table.body.len() as u64),
+                estimated: false,
                 at: Some(scan.at(table)),
             });
             sources.push(PartSource {

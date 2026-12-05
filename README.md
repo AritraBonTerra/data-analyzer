@@ -2,7 +2,7 @@
 
 # Data Analyzer
 
-A free, native app for macOS and Linux for opening and exploring data files: CSV, TSV, Excel (xlsx/xls), Parquet and JSON/NDJSON. Double-click a file and you get a fast table with column stats, sorting, filtering, search and SQL. Multi-GB files open instantly and finish loading in seconds.
+A free, native app for macOS and Linux for opening and exploring data files: CSV, TSV, Excel (xlsx/xls), Parquet, JSON/NDJSON and DuckDB databases. Double-click a file and you get a fast table with column stats, sorting, filtering, search and SQL. Multi-GB files open instantly and finish loading in seconds.
 
 ![Data Analyzer showing a 30M-row CSV with the stats panel](docs/screenshots/stats-histogram-light.png)
 
@@ -24,7 +24,8 @@ A free, native app for macOS and Linux for opening and exploring data files: CSV
 - **Values read as written.** Text columns of `$1,234.00`, `12.6%`, `1.424,50`, mixed date spellings or Yes/No load as numbers, dates and booleans, shown the way the file wrote them; a column with one value that doesn't fit stays text. Times with a time zone show in UTC, and export that way, without the zone. Files in Windows-1252 or UTF-16 open too.
 - **Finds the table.** Titles, notes and totals rows around a table are set aside and kept under File notes; multi-row headers are joined; two tables in one file or sheet become two tabs. One line under the toolbar says what was done, and *Adjust import* corrects a wrong guess.
 - **Nested data.** A JSON file that wraps its records opens as rows, and nested objects in JSON and Parquet open into columns like `customer.address.city`.
-- **Excel sheets** as tabs. **Default app** for data files via *Data Analyzer → Make Default for Data Files…* (on Linux, *Help → Make Default for Data Files…*, which also adds the app to your app menu).
+- **Parquet folders.** *File → Open Folder…* (or dropping a folder) opens every Parquet file in it (`.parquet` or `.pq`, at any depth, hidden ones skipped) as one table; `key=value` partition folders become columns. Files added to the folder later join when you open it again. The info button by the file kind shows what the footer says: rows, row groups, compression, writer and key/value metadata (totals for a folder).
+- **Excel sheets** as tabs; switching sheets doesn't read the workbook again (up to 16 MB). **DuckDB files** (`.duckdb`, `.ddb`) open read-only with a tab per table and view; in SQL the other tables are `src.<table>`. **Default app** for data files via *Data Analyzer → Make Default for Data Files…* (on Linux, *Help → Make Default for Data Files…*, which also adds the app to your app menu).
 - **Settings** (⌘, or Ctrl+,): light, dark or system appearance, four themes, and every shortcut can be changed. **Zoom** with ⌘+ / ⌘− / ⌘0 makes text, rows and panels bigger or smaller in every window.
 
 Measured on an M4 Pro with a 2.4 GB, 30M-row CSV (release build, warm disk): first rows in 170 ms, full load in 3.5 s, any page in about 4 ms, sort in 2.2 s, search in 1 s.
@@ -38,7 +39,7 @@ Releases from 0.2.1 on are signed with a Developer ID and notarized by Apple, so
 ```sh
 chmod +x Data-Analyzer-x86_64.AppImage && ./Data-Analyzer-x86_64.AppImage
 ```
-*Help → Make Default for Data Files…* adds it to your app menu and makes it open CSV, Excel, Parquet and JSON files.
+*Help → Make Default for Data Files…* adds it to your app menu and makes it open CSV, Excel, Parquet, JSON and DuckDB files.
 It needs FUSE (`fusermount3`), which desktop distributions ship; without it, run it with `--appimage-extract-and-run`.
 
 Updates: each time the app opens it asks GitHub whether a newer release exists, and offers to install it. Install downloads the new version,

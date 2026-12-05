@@ -59,7 +59,7 @@ impl Welcome {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let dir = path.parent().map(shorten_home).unwrap_or_default();
-                    let kind = FileKind::detect(&path).map(|k| k.label()).unwrap_or("");
+                    let kind = kind_label(&path);
                     let open_path = path.clone();
                     let remove_path = path.clone();
                     h_flex()
@@ -135,12 +135,26 @@ fn shorten_home(path: &std::path::Path) -> String {
     }
 }
 
-/// Icon for a file kind in lists.
+/// The kind of file at `path` for lists and the title bar, like `CSV`, or
+/// `Parquet folder` for any folder, without looking inside it, as drawing
+/// happens every frame. Empty for a kind it can't open.
+pub fn kind_label(path: &std::path::Path) -> &'static str {
+    if path.is_dir() {
+        return "Parquet folder";
+    }
+    FileKind::detect(path).map_or("", FileKind::label)
+}
+
+/// Icon for a file kind in lists; a folder (of Parquet files) gets a folder.
 pub fn file_icon(path: &std::path::Path) -> &'static str {
+    if path.is_dir() {
+        return "icons/folder.svg";
+    }
     match FileKind::detect(path) {
         Some(FileKind::Excel) => "icons/file-spreadsheet.svg",
         Some(FileKind::Json | FileKind::NdJson) => "icons/file-braces.svg",
         Some(FileKind::Parquet) => "icons/file-box.svg",
+        Some(FileKind::Database) => "icons/database.svg",
         _ => "icons/file-text.svg",
     }
 }
@@ -151,7 +165,7 @@ impl Render for Welcome {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let recent = self.render_recent(cx);
-        let formats = ["CSV", "TSV", "Excel", "Parquet", "JSON", "NDJSON"];
+        let formats = ["CSV", "TSV", "Excel", "Parquet", "JSON", "NDJSON", "DuckDB"];
 
         v_flex()
             .size_full()

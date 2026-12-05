@@ -17,7 +17,7 @@ use crate::document::{
 };
 use crate::settings::{OpenSettings, ResetZoom, SettingsStore, ZoomIn, ZoomOut};
 use crate::sql::{CancelQuery, RunQuery};
-use crate::{CloseWindow, Minimize, NewWindow, Open, Quit};
+use crate::{CloseWindow, Minimize, NewWindow, Open, OpenFolder, Quit};
 
 /// A command that can have a shortcut.
 pub struct Command {
@@ -43,6 +43,14 @@ pub const COMMANDS: &[Command] = &[
         defaults: &["secondary-o"],
         context: None,
         action: || Box::new(Open),
+    },
+    Command {
+        id: "open_folder",
+        name: "Open Folder…",
+        group: "File",
+        defaults: &["secondary-shift-o"],
+        context: None,
+        action: || Box::new(OpenFolder),
     },
     Command {
         id: "new_window",

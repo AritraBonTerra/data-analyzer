@@ -4,7 +4,7 @@
 //! We avoid DuckDB's Excel extension: it is downloaded at runtime, can't read
 //! `.xls`, and infers types from the first data row only.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use calamine::{Data, Range, Reader as _, open_workbook_auto};
@@ -14,25 +14,48 @@ use duckdb::{Connection, appender_params_from_iter};
 use crate::layout::{Cell, Table, unique_names};
 use crate::sql::quote_ident;
 
-/// Every sheet of the workbook, in order, with its name. A sheet that can't be
-/// read comes back empty, so one bad sheet doesn't stop the others opening.
-pub(crate) fn read_sheets(path: &Path) -> Result<Vec<(String, Range<Data>)>> {
-    let mut workbook = open_workbook_auto(path).context("couldn't open the workbook")?;
-    let names = workbook.sheet_names();
-    Ok(names
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let range = workbook
-                .worksheet_range_at(index)
-                .and_then(Result::ok)
-                .unwrap_or_else(Range::empty);
-            (name, range)
-        })
-        .collect())
+/// A workbook's sheets, parsed once. A reopen of the same file, for another
+/// sheet or another import plan, can pass it back in
+/// [`crate::OpenOptions::workbook`] to skip reading the file again, even
+/// once the file is gone.
+#[derive(Debug)]
+pub struct Workbook {
+    /// The file it was read from, absolute with links resolved.
+    pub(crate) path: PathBuf,
+    /// Every sheet, in order, with its name.
+    pub(crate) sheets: Vec<(String, Range<Data>)>,
 }
 
-/// The sheet at `index`, read again (for a preview after opening).
+impl Workbook {
+    /// Reads every sheet of the file at the resolved `path`. A sheet that
+    /// can't be read comes back empty, so one bad sheet doesn't stop the
+    /// others opening.
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let mut workbook = open_workbook_auto(path).context("couldn't open the workbook")?;
+        let names = workbook.sheet_names();
+        let sheets = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let range = workbook
+                    .worksheet_range_at(index)
+                    .and_then(Result::ok)
+                    .unwrap_or_else(Range::empty);
+                (name, range)
+            })
+            .collect();
+        Ok(Self {
+            path: path.to_path_buf(),
+            sheets,
+        })
+    }
+}
+
+/// Workbook files larger than this aren't kept parsed while open: their
+/// cells can take many times the file's size in memory.
+pub(crate) const KEEP_LIMIT: u64 = 16 << 20;
+
+/// The sheet at `index`, read again (for a preview of a workbook not kept).
 pub(crate) fn read_sheet(path: &Path, index: usize) -> Result<Range<Data>> {
     let mut workbook = open_workbook_auto(path).context("couldn't open the workbook")?;
     workbook

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,11 +11,12 @@ use crate::clean::{
     self, Cleaning, Conversion, Decimal, Fit, Mark, NumberFormat, ReadAs, ValueOptions,
 };
 use crate::encoding::{self, Decode, Encoding};
-use crate::excel;
-use crate::format::FileKind;
+use crate::excel::{self, Workbook};
+use crate::format::{self, FileKind};
 use crate::import::{self, Delimiter, Import, ImportPlan, Load, Note, Part, Preview, Scan};
 use crate::layout;
 use crate::nested::{self, Opened};
+use crate::parquet::{self, ParquetDetails};
 use crate::sql::{ViewSpec, quote_ident, quote_str};
 
 /// Broad type families, used for alignment, filters and which chart to draw.
@@ -205,6 +207,10 @@ pub struct OpenOptions {
     /// How values are read: the decimal mark and the type of each column.
     /// Pass [`Dataset::values`] to keep the user's choices on a reopen.
     pub values: ValueOptions,
+    /// The parsed sheets of this same Excel file, from [`Dataset::workbook`],
+    /// so a reopen for another sheet or plan doesn't read the file again.
+    /// `None` reads it. Ignored for another file or format.
+    pub workbook: Option<Arc<Workbook>>,
 }
 
 /// Longest cell text returned by [`Dataset::fetch`]; the grid can't show more anyway.
@@ -251,6 +257,13 @@ pub struct Dataset {
     /// cleaning from the loaded types; `data` shows them opened.
     opened: Mutex<Opened>,
     import: Import,
+    /// An Excel file's parsed sheets, kept for [`Dataset::workbook`] and
+    /// previews unless the file is large.
+    workbook: Option<Arc<Workbook>>,
+    /// The open table or view of a DuckDB file, like `src."main"."sales"`.
+    table: Option<String>,
+    /// For a folder of Parquet files, the files and how they're read.
+    folder: Option<Folder>,
     session_dir: PathBuf,
     root: Mutex<Option<Connection>>,
     loaded: AtomicBool,
@@ -285,11 +298,23 @@ impl Dataset {
     /// Opens a file far enough to show its schema and first rows. For CSV/JSON
     /// this only sniffs the file; call [`Dataset::materialize`] next.
     pub fn open(path: &Path, options: &OpenOptions) -> Result<Self> {
-        let path = path
-            .canonicalize()
-            .with_context(|| format!("couldn't find {}", path.display()))?;
-        let kind = FileKind::detect(&path)
-            .ok_or_else(|| anyhow!("Data Analyzer can't open this kind of file"))?;
+        // A workbook kept from this file holds its sheets, so the file may be gone.
+        let kept = options
+            .workbook
+            .clone()
+            .filter(|w| resolve(path).as_ref() == Some(&w.path));
+        let path = match &kept {
+            Some(workbook) => workbook.path.clone(),
+            None => path
+                .canonicalize()
+                .with_context(|| format!("couldn't find {}", path.display()))?,
+        };
+        let folder = path.is_dir().then(|| parquet_folder(&path)).transpose()?;
+        let kind = match folder {
+            Some(_) => FileKind::Parquet,
+            None => FileKind::detect(&path)
+                .ok_or_else(|| anyhow!("Data Analyzer can't open this kind of file"))?,
+        };
 
         let session_dir = options.cache_dir.join(format!(
             "session-{}-{}",
@@ -340,6 +365,9 @@ impl Dataset {
             cleaning: Mutex::new(()),
             opened: Mutex::new(Opened::default()),
             import: Import::unscanned(),
+            workbook: kept,
+            table: None,
+            folder,
             session_dir,
             root: Mutex::new(Some(conn)),
             loaded: AtomicBool::new(!kind.needs_materialize()),
@@ -370,7 +398,12 @@ impl Dataset {
         let plan = options.plan.as_ref();
         match self.kind {
             FileKind::Excel => {
-                let sheets = excel::read_sheets(&self.path)?;
+                let kept = self.workbook.take();
+                let workbook = match &kept {
+                    Some(workbook) => workbook.clone(),
+                    None => Arc::new(Workbook::read(&self.path)?),
+                };
+                let sheets = &workbook.sheets;
                 if sheets.is_empty() {
                     bail!("the workbook has no sheets");
                 }
@@ -392,8 +425,48 @@ impl Dataset {
                     }
                 }
                 self.clean_quietly(&conn);
+                let size = std::fs::metadata(&self.path).map_or(u64::MAX, |m| m.len());
+                if kept.is_some() || size <= excel::KEEP_LIMIT {
+                    self.workbook = Some(workbook);
+                }
             }
             FileKind::Parquet => self.clean_quietly(&conn),
+            FileKind::Database => {
+                conn.execute_batch(&format!(
+                    "ATTACH {} AS src (READ_ONLY)",
+                    quote_str(&self.path.to_string_lossy())
+                ))
+                .context("couldn't open the database")?;
+                let (parts, tables): (Vec<Part>, Vec<String>) =
+                    database_tables(&conn)?.into_iter().unzip();
+                if parts.is_empty() {
+                    bail!("the database has no tables");
+                }
+                // A view can name tables that are gone. Opening one says why;
+                // by default the first part that reads opens instead.
+                let readable = |ix: usize| {
+                    conn.prepare(&format!("SELECT * FROM {} LIMIT 0", tables[ix]))
+                        .map(drop)
+                };
+                let mut import = Import::listed(parts, options.part);
+                if let Err(err) = readable(import.part) {
+                    let other = options
+                        .part
+                        .is_none()
+                        .then(|| (0..tables.len()).find(|&ix| readable(ix).is_ok()))
+                        .flatten();
+                    match other {
+                        Some(ix) => import.part = ix,
+                        None => {
+                            let label = &import.parts[import.part].label;
+                            return Err(err).with_context(|| format!("couldn't read {label}"));
+                        }
+                    }
+                }
+                self.table = Some(tables[import.part].clone());
+                self.import = import;
+                self.clean_quietly(&conn);
+            }
             _ => {
                 if matches!(self.kind, FileKind::Csv | FileKind::Tsv) {
                     self.scan_csv(options)?;
@@ -686,7 +759,7 @@ impl Dataset {
             .unwrap_or_default();
         let from = self.base();
         let check = self.check();
-        let auto = self.kind != FileKind::Parquet;
+        let auto = !self.kind.is_typed();
         let cleaning = clean::clean(conn, &check, &values, auto, &|| self.delimiter_char(conn))?;
         conn.execute_batch(&format!(
             "CREATE OR REPLACE VIEW data AS {}",
@@ -750,13 +823,18 @@ impl Dataset {
         self.opened.lock().unwrap().wrap(&self.raw())
     }
 
-    /// The rows as read: the loaded table, the Parquet file, or the reader
-    /// of a CSV/JSON file not loaded yet.
+    /// The rows as read: the loaded table, the Parquet file or folder, the
+    /// DuckDB file's table, or the reader of a CSV/JSON file not loaded yet.
+    /// A folder's files are matched by column name, so a column some files
+    /// lack is empty there, and `key=value` folders add their key as a column
+    /// (see [`parquet_folder`]).
     fn raw(&self) -> String {
         match self.kind {
-            FileKind::Parquet => {
-                format!("read_parquet({})", quote_str(&self.path.to_string_lossy()))
-            }
+            FileKind::Parquet => match &self.folder {
+                Some(folder) => folder.relation.clone(),
+                None => format!("read_parquet({})", quote_str(&self.path.to_string_lossy())),
+            },
+            FileKind::Database => self.table.clone().unwrap_or_default(),
             kind if kind.needs_materialize() && !self.is_loaded() => {
                 self.reader(*self.level.lock().unwrap())
             }
@@ -816,8 +894,28 @@ impl Dataset {
         self.kind
     }
 
+    /// Whether this is a folder of Parquet files, read as one table.
+    pub fn is_folder(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    /// What the Parquet file's footer says (rows, row groups, codecs, writer,
+    /// key/value metadata), or a folder's totals. Reads every footer of a
+    /// folder, so call it when asked for, not on open. Fails for other kinds.
+    pub fn parquet_details(&self) -> Result<ParquetDetails> {
+        if self.kind != FileKind::Parquet {
+            bail!("not a Parquet file");
+        }
+        let files = match &self.folder {
+            Some(folder) => file_list(&folder.files),
+            None => quote_str(&self.path.to_string_lossy()),
+        };
+        parquet::details(&self.connection()?, &files, self.is_folder())
+    }
+
     /// The tables in the file: one per table found on each sheet or in the
-    /// CSV, plus each sheet with no table, read whole. Always at least one.
+    /// CSV, plus each sheet with no table, read whole; or each table and
+    /// view of a DuckDB file. Always at least one.
     pub fn parts(&self) -> &[Part] {
         &self.import.parts
     }
@@ -828,8 +926,8 @@ impl Dataset {
     }
 
     /// How the open part was read: detected, or the plan it was opened with.
-    /// `None` for files that aren't scanned (Parquet, JSON, large or
-    /// compressed CSV), where there's nothing to adjust.
+    /// `None` for files that aren't scanned (Parquet, JSON, DuckDB, large
+    /// or compressed CSV), where there's nothing to adjust.
     pub fn plan(&self) -> Option<&ImportPlan> {
         self.import.plan.as_ref()
     }
@@ -936,15 +1034,19 @@ impl Dataset {
 
     /// The raw rows of the open part's file or sheet, each with its role
     /// under `plan`, for drawing the plan over the file. `None` for files
-    /// that aren't scanned, or that can no longer be read. Reads the file or
-    /// sheet again on each call rather than keeping a copy of every cell
-    /// while it is open: it is only called while the user adjusts the import.
+    /// that aren't scanned, or that can no longer be read. Reads a CSV file,
+    /// or a sheet of a workbook not kept, again on each call rather than
+    /// keeping a copy of every cell while it is open: it is only called
+    /// while the user adjusts the import.
     pub fn preview(&self, plan: &ImportPlan) -> Option<Preview> {
         self.import.plan?;
         let (grid, lines) = match self.kind {
             FileKind::Excel => {
-                let range = excel::read_sheet(&self.path, self.import.scan).ok()?;
-                (excel::grid(&range), Vec::new())
+                let grid = match &self.workbook {
+                    Some(workbook) => excel::grid(&workbook.sheets.get(self.import.scan)?.1),
+                    None => excel::grid(&excel::read_sheet(&self.path, self.import.scan).ok()?),
+                };
+                (grid, Vec::new())
             }
             _ => {
                 let tsv = self.kind == FileKind::Tsv;
@@ -953,6 +1055,13 @@ impl Dataset {
             }
         };
         self.import.preview(&grid, &lines, plan)
+    }
+
+    /// An Excel file's parsed sheets, to pass in [`OpenOptions::workbook`]
+    /// when reopening it. `None` for other formats and for workbooks over
+    /// 16 MB, which are read again on each open.
+    pub fn workbook(&self) -> Option<Arc<Workbook>> {
+        self.workbook.clone()
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1324,6 +1433,25 @@ impl Dataset {
                 path.display()
             );
         };
+        // Parquet is read in place, so writing over a file being read would
+        // destroy it mid-read.
+        if self.kind == FileKind::Parquet
+            && let Some(dest) = resolve(path)
+        {
+            let inputs = match &self.folder {
+                Some(folder) => folder.files.as_slice(),
+                None => std::slice::from_ref(&self.path),
+            };
+            if inputs
+                .iter()
+                .any(|f| f.canonicalize().is_ok_and(|f| f == dest))
+            {
+                bail!(
+                    "can't export onto {}, which the open table reads; choose another name or folder",
+                    dest.display()
+                );
+            }
+        }
         let conn = self.connection()?;
         conn.set_query_progress_tracking(true)?;
         let latest =
@@ -1544,6 +1672,133 @@ impl<'a> Latest<'a> {
             Err(Cancelled.into())
         }
     }
+}
+
+/// The tables and views of the DuckDB file attached as `src`, by schema and
+/// name, each as a part and the relation to read it from.
+fn database_tables(conn: &Connection) -> Result<Vec<(Part, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT schema_name, table_name, estimated_size FROM duckdb_tables()
+         WHERE database_name = 'src' AND NOT internal
+         UNION ALL
+         SELECT schema_name, view_name, NULL FROM duckdb_views()
+         WHERE database_name = 'src' AND NOT internal
+         ORDER BY schema_name, table_name",
+    )?;
+    let tables = stmt
+        .query_map([], |r| {
+            let (schema, name): (String, String) = (r.get(0)?, r.get(1)?);
+            let rows = r.get::<_, Option<i64>>(2)?;
+            // A name with a dot or quote in it is quoted, so `"sales.q1"`
+            // and `sales.q1` (table `q1` in schema `sales`) differ.
+            let quoted = |s: &str| {
+                if s.contains(['.', '"']) {
+                    quote_ident(s)
+                } else {
+                    s.to_string()
+                }
+            };
+            let label = if schema == "main" {
+                quoted(&name)
+            } else {
+                format!("{}.{}", quoted(&schema), quoted(&name))
+            };
+            let part = Part {
+                label,
+                rows: rows.map(|n| n as u64),
+                estimated: rows.is_some(),
+                at: None,
+            };
+            let relation = format!("src.{}.{}", quote_ident(&schema), quote_ident(&name));
+            Ok((part, relation))
+        })?
+        .collect::<duckdb::Result<_>>()?;
+    Ok(tables)
+}
+
+/// A folder of Parquet files opened as one table.
+struct Folder {
+    /// The files read, sorted. Listed at open, so files added later, such as
+    /// an export into the folder, don't join the table.
+    files: Vec<PathBuf>,
+    /// The relation reading `files` (see [`parquet_folder`]).
+    relation: String,
+}
+
+/// Lists the Parquet files in the folder `dir` and how to read them as one
+/// table. Files are matched by column name; files under the same `key=value`
+/// folder keys are read together so the keys become columns, and the groups
+/// are stacked by name, a key a group lacks being NULL there. Fails when
+/// there are no files, when a folder in it can't be read, or when a path
+/// would read as a glob.
+fn parquet_folder(dir: &Path) -> Result<Folder> {
+    let mut files: Vec<PathBuf> = format::parquet_files(dir).collect::<std::io::Result<_>>()?;
+    if files.is_empty() {
+        bail!("the folder has no Parquet files (.parquet or .pq)");
+    }
+    if files
+        .iter()
+        .any(|f| f.to_string_lossy().contains(['*', '?', '[']))
+    {
+        bail!("can't open a folder whose paths have *, ? or [ in them; rename or move it first");
+    }
+    files.sort();
+    let mut groups: BTreeMap<Vec<&str>, Vec<&PathBuf>> = BTreeMap::new();
+    for file in &files {
+        let folders = file.strip_prefix(dir).ok().and_then(Path::parent);
+        let mut keys: Vec<&str> = folders
+            .into_iter()
+            .flat_map(Path::components)
+            .filter_map(|c| c.as_os_str().to_str()?.split_once('='))
+            .map(|(key, _)| key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        keys.sort_unstable();
+        groups.entry(keys).or_default().push(file);
+    }
+    // Each group guesses its key types on its own, so one could read a key as
+    // a date and another as a number, and the stack would fail. With several
+    // groups the keys are kept as text.
+    let autocast = if groups.len() > 1 {
+        ", hive_types_autocast = false"
+    } else {
+        ""
+    };
+    let reads: Vec<String> = groups
+        .into_values()
+        .map(|group| {
+            format!(
+                "read_parquet({}, union_by_name = true{autocast})",
+                file_list(group)
+            )
+        })
+        .collect();
+    let relation = match reads.as_slice() {
+        [one] => one.clone(),
+        _ => {
+            let selects: Vec<String> = reads.iter().map(|r| format!("SELECT * FROM {r}")).collect();
+            format!("({})", selects.join(" UNION ALL BY NAME "))
+        }
+    };
+    Ok(Folder { files, relation })
+}
+
+/// `files` as a DuckDB list of strings, like `['/d/a.parquet']`.
+fn file_list<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> String {
+    let quoted: Vec<String> = files
+        .into_iter()
+        .map(|f| quote_str(&f.to_string_lossy()))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// `path` made absolute with links resolved, through its folder when the
+/// file itself is gone. `None` when the folder can't be found either.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    path.canonicalize()
+        .ok()
+        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
 }
 
 fn count(conn: &Connection, relation: &str) -> Result<u64> {
