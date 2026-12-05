@@ -461,6 +461,82 @@ fn sql_queries() {
 }
 
 #[test]
+fn sql_shows_what_commands_return() {
+    let s = Scratch::new();
+    let (ds, _) = numbers(&s);
+    // DuckDB reads these as subqueries, so they come back typed.
+    for sql in [
+        "DESCRIBE data",
+        "SHOW TABLES",
+        "SUMMARIZE data",
+        "PIVOT (SELECT n % 2 AS odd, label FROM data) ON odd USING count(*)",
+    ] {
+        let SqlOutcome::Rows(frame) = ds.query(sql).unwrap() else {
+            panic!("{sql}: expected rows");
+        };
+        assert!(frame.rows.is_some_and(|n| n >= 1), "{sql}");
+    }
+    let SqlOutcome::Rows(described) = ds.query("DESCRIBE data").unwrap() else {
+        panic!("expected rows");
+    };
+    assert_eq!(described.rows, Some(3));
+    assert_eq!(
+        cells(&ds.fetch(&described, 0, 1).unwrap())[0][..2],
+        ["n", "BIGINT"]
+    );
+    // One EXPLAIN's plan, as text.
+    for sql in ["EXPLAIN SELECT 1", "explain\nSELECT n FROM data;"] {
+        let SqlOutcome::Rows(plan) = ds.query(sql).unwrap() else {
+            panic!("{sql}: expected rows");
+        };
+        assert_eq!(names(&plan), ["explain_key", "explain_value"], "{sql}");
+        assert!(!ds.fetch(&plan, 0, 1).unwrap().rows.is_empty(), "{sql}");
+    }
+    // Everything else just runs: commands, writes, several statements.
+    for sql in [
+        "CALL checkpoint()",
+        "PRAGMA version",
+        "CREATE TABLE mine AS SELECT * FROM data",
+        "UPDATE mine SET n = 0",
+        "SELECT 1; SELECT 2",
+        "EXPLAIN SELECT 1; SELECT 42",
+    ] {
+        assert!(matches!(ds.query(sql).unwrap(), SqlOutcome::Done), "{sql}");
+    }
+    // Errors are about the query as typed, not the table it's copied into.
+    let err = ds.query("SELECT nope FROM data").unwrap_err().to_string();
+    assert!(err.contains("nope") && !err.contains("_query_"), "{err}");
+}
+
+/// SQL can drop `data`; [`Dataset::data_columns`] tells, and reopening the
+/// file reads it afresh.
+#[test]
+fn sql_that_drops_data_is_found_and_reopening_mends_it() {
+    for sql in [
+        "DROP VIEW data",
+        "DROP TABLE _data",
+        // Swaps the session's own database out from under every connection.
+        "ATTACH ':memory:' AS m; USE m; DETACH data",
+    ] {
+        let s = Scratch::new();
+        let (ds, _) = numbers(&s);
+        // Your own tables, from `data` too, leave it be.
+        ds.query("CREATE TABLE mine AS SELECT * FROM data").unwrap();
+        assert!(ds.data_columns().is_ok(), "{sql}");
+        let _ = ds.query(sql);
+        assert!(ds.data_columns().is_err(), "{sql}");
+        let path = ds.path().to_path_buf();
+        drop(ds);
+        let reopened = s.open(&path);
+        assert_eq!(
+            reopened.materialize(&|_| {}).unwrap().rows,
+            Some(101),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn frames_stay_readable_while_held() {
     let s = Scratch::new();
     let (ds, base) = numbers(&s);

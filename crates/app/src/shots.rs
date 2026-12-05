@@ -34,7 +34,8 @@ use gpui_kit::{
 
 use da_core::{Aggregate, ChartKind, ChartSpec, Filter, FilterOp, ReadAs};
 
-use crate::document::{AdjustImport, Document, ToggleChart, ToggleStats};
+use crate::document::{AdjustImport, Document, ToggleChart, ToggleSql, ToggleStats};
+use crate::history::HistoryStore;
 use crate::recent::RecentStore;
 use crate::settings::{self, Appearance, SettingsStore};
 use crate::settings_window::{Page, SettingsView};
@@ -313,6 +314,19 @@ fn scenarios() -> Vec<Scenario> {
             })
             .action(ToggleChart),
         Scenario::new("chart-top20", &many).action(ToggleChart),
+        Scenario::new("sql-history", &sales)
+            .action(ToggleSql)
+            .with(|doc, _, cx| doc.run_sql("SELECT * FROM data", cx))
+            .with(|doc, _, cx| {
+                doc.run_sql(
+                    "SELECT region, count(*) AS orders\nFROM data\nGROUP BY region",
+                    cx,
+                )
+            })
+            .with(|doc, _, cx| {
+                doc.sql_panel()
+                    .update(cx, |panel, cx| panel.toggle_history(cx))
+            }),
         Scenario::new("chart-with-stats", &sales)
             .select("product")
             .action(ToggleStats)
@@ -656,6 +670,10 @@ impl Scenario {
             cx.set_global(Windows::default());
             // Never written: nothing in a scenario edits the recent list.
             cx.set_global(RecentStore::load(out_dir.join("recent.json")));
+            // Queries a scenario runs; starts empty each run.
+            let history_file = std::env::temp_dir().join(format!("da-shots-history-{name}.json"));
+            let _ = std::fs::remove_file(&history_file);
+            cx.set_global(HistoryStore::load(history_file));
             let store = cx.global_mut::<SettingsStore>();
             store.settings.theme = self.theme.into();
             store.settings.appearance = match self.mode {
