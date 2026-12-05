@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "da-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "data-analyzer"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
