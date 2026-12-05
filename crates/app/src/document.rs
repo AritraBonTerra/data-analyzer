@@ -235,6 +235,18 @@ impl ProfileKey {
     }
 }
 
+/// The epoch for a view landing now, given the current `epoch`. A view
+/// that `overlapped` SQL takes an epoch no other view shares, and `epoch`
+/// moves past it, so the next view never reuses its profile.
+fn landed_epoch(epoch: &mut u64, overlapped: bool) -> u64 {
+    if overlapped {
+        *epoch += 2;
+        *epoch - 1
+    } else {
+        *epoch
+    }
+}
+
 /// Whether SQL that ended with `outcome` moves [`Document::data_epoch`]:
 /// only for the part it was started in (`opened_in`, still `open_now`), and
 /// only if it may have written rows. That is a statement with no result set
@@ -1042,13 +1054,12 @@ impl Document {
     }
 
     /// The key of a view of the frame with id `base`, landing now for a
-    /// change that `began` at that mark: under a fresh epoch if SQL
-    /// overlapped it (see [`SqlMark::overlaps`]).
+    /// change that `began` at that mark. If SQL overlapped it (see
+    /// [`SqlMark::overlaps`]), the frame may hold rows from before a write,
+    /// so it gets an epoch of its own and later views start past it.
     fn landed_key(&mut self, base: u64, began: SqlMark, spec: &ViewSpec) -> ProfileKey {
-        if began.overlaps(self.sql_mark()) {
-            self.data_epoch += 1;
-        }
-        ProfileKey::new(base, self.data_epoch, spec)
+        let overlapped = began.overlaps(self.sql_mark());
+        ProfileKey::new(base, landed_epoch(&mut self.data_epoch, overlapped), spec)
     }
 
     /// Shows the pending sort and filter state in the headers right away,
@@ -3032,7 +3043,8 @@ mod tests {
     };
 
     use super::{
-        Choices, ProfileKey, Reading, SqlMark, Stamp, describe_filter, sql_moves_epoch, strip_text,
+        Choices, ProfileKey, Reading, SqlMark, Stamp, describe_filter, landed_epoch,
+        sql_moves_epoch, strip_text,
     };
 
     #[test]
@@ -3142,6 +3154,14 @@ mod tests {
         assert!(idle.overlaps(SqlMark { started: 5, ..idle }));
         // SQL that moved the epoch in between.
         assert!(idle.overlaps(SqlMark { epoch: 3, ..idle }));
+
+        // The overlapping view's epoch is its own: the next view doesn't share it.
+        let mut epoch = 7;
+        let overlapping = landed_epoch(&mut epoch, true);
+        let next = landed_epoch(&mut epoch, false);
+        assert_ne!(overlapping, 7);
+        assert_ne!(overlapping, next);
+        assert_eq!(landed_epoch(&mut epoch, false), next);
     }
 
     #[test]

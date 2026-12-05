@@ -93,6 +93,9 @@ impl Dataset {
             .map(|s| format!("count(*) - count({})", quote_ident(&s.name)))
             .collect::<Vec<_>>()
             .join(", ");
+        // A cancel between the two queries reaches an idle connection, so
+        // look before starting the second scan.
+        latest.check()?;
         let nulls: Vec<i64> = latest.finish(
             conn.query_row(
                 &format!("SELECT {counts} FROM {}", frame.relation),
