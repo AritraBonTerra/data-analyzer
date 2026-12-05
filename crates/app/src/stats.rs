@@ -7,6 +7,8 @@ use da_core::{
     Bin, Cancelled, Column, ColumnKind, ColumnSummary, Dataset, Distribution, Filter, FilterOp,
     Frame, tidy_number,
 };
+
+use crate::filter::{FilterChange, Match, same_pick};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -21,7 +23,7 @@ const TOP: usize = 12;
 
 #[derive(Clone, Debug)]
 pub enum StatsEvent {
-    AddFilter(Filter),
+    Filter(FilterChange),
     Close,
 }
 
@@ -38,6 +40,9 @@ pub struct StatsPanel {
     generation: u64,
     hovered: Option<usize>,
     scroll: ScrollHandle,
+    /// The column's picked values, ticked in its top values. While some
+    /// are, the counts leave the picks out, so every value can be picked.
+    picked: Vec<Option<String>>,
 }
 
 impl StatsPanel {
@@ -52,6 +57,7 @@ impl StatsPanel {
             generation: 0,
             hovered: None,
             scroll: ScrollHandle::new(),
+            picked: Vec::new(),
         }
     }
 
@@ -123,6 +129,14 @@ impl StatsPanel {
     pub fn set_summary(&mut self, summary: Option<ColumnSummary>, cx: &mut Context<Self>) {
         self.summary = summary;
         cx.notify();
+    }
+
+    /// Ticks the column's picked values; see [`crate::filter::picked`].
+    pub fn set_picked(&mut self, picked: Vec<Option<String>>, cx: &mut Context<Self>) {
+        if self.picked != picked {
+            self.picked = picked;
+            cx.notify();
+        }
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -282,10 +296,10 @@ impl StatsPanel {
                             }))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let (Some(column), (Some(a), Some(b))) = (&column, &range) {
-                                    cx.emit(StatsEvent::AddFilter(Filter {
+                                    cx.emit(StatsEvent::Filter(FilterChange::Set(Filter {
                                         column: column.name.clone(),
                                         op: FilterOp::Between(a.clone(), b.clone()),
-                                    }));
+                                    })));
                                 }
                             }))
                             .child(div().w_full().h(height).rounded_t(px(2.)).bg(
@@ -334,15 +348,20 @@ impl StatsPanel {
         let max = values.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1) as f32;
         let muted = cx.theme().muted_foreground;
 
+        // `pick` is the value a click ticks or unticks (`Some(None)` for null).
         let row =
             |ix: usize,
              label: SharedString,
              count: u64,
              is_null: bool,
-             filter: Option<FilterOp>| {
+             pick: Option<Option<String>>| {
                 let share = count as f32 / max;
                 let column = column.clone();
-                let clickable = filter.is_some();
+                let clickable = pick.is_some();
+                let checked = pick.as_ref().is_some_and(|v| {
+                    let by = column.as_ref().map_or(Match::Text, Match::of);
+                    self.picked.iter().any(|p| same_pick(by, p, v))
+                });
                 v_flex()
                     .id(("cat", ix))
                     .w_full()
@@ -355,10 +374,11 @@ impl StatsPanel {
                         this.cursor_pointer()
                             .hover(|s| s.bg(cx.theme().secondary_hover))
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                if let (Some(column), Some(op)) = (&column, &filter) {
-                                    cx.emit(StatsEvent::AddFilter(Filter {
+                                if let (Some(column), Some(value)) = (&column, &pick) {
+                                    cx.emit(StatsEvent::Filter(FilterChange::Pick {
                                         column: column.name.clone(),
-                                        op: op.clone(),
+                                        by: Match::of(column),
+                                        value: value.clone(),
                                     }));
                                 }
                             }))
@@ -368,6 +388,15 @@ impl StatsPanel {
                             .w_full()
                             .justify_between()
                             .gap(px(8.))
+                            .when(checked, |this| {
+                                this.child(
+                                    Icon::empty()
+                                        .path("icons/check.svg")
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(palette.accent),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -375,6 +404,7 @@ impl StatsPanel {
                                     .truncate()
                                     .text_sm()
                                     .when(is_null, |this| this.text_color(palette.null))
+                                    .when(checked, |this| this.font_weight(FontWeight::MEDIUM))
                                     .child(label),
                             )
                             .child(
@@ -411,27 +441,34 @@ impl StatsPanel {
             .iter()
             .enumerate()
             .map(|(ix, (value, count))| match value {
-                Some(v) if v.is_empty() => row(
-                    ix,
-                    "(empty text)".into(),
-                    *count,
-                    true,
-                    Some(FilterOp::Equals(String::new())),
-                ),
+                Some(v) if v.is_empty() => {
+                    row(ix, "(empty text)".into(), *count, true, Some(value.clone()))
+                }
                 Some(v) => row(
                     ix,
                     formatted(format, v).unwrap_or_else(|| v.clone()).into(),
                     *count,
                     false,
-                    Some(FilterOp::Equals(v.clone())),
+                    Some(value.clone()),
                 ),
-                None => row(ix, "null".into(), *count, true, Some(FilterOp::IsNull)),
+                None => row(ix, "null".into(), *count, true, Some(None)),
             })
             .collect();
         if other > 0 {
             rows.push(row(values.len(), "Other values".into(), other, true, None));
         }
-        v_flex().w_full().children(rows)
+        v_flex()
+            .w_full()
+            .children(rows)
+            .when(!self.picked.is_empty(), |this| {
+                this.child(
+                    div()
+                        .pt(px(6.))
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Counts ignore which values are picked."),
+                )
+            })
     }
 
     fn render_distribution(&self, cx: &mut Context<Self>) -> Div {

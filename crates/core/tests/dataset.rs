@@ -408,6 +408,76 @@ fn sort_filter_and_search() {
 }
 
 #[test]
+fn one_of_and_facets() {
+    let s = Scratch::new();
+    let (ds, base) = numbers(&s);
+    let filter = |column: &str, op| Filter {
+        column: column.into(),
+        op,
+    };
+
+    // Picked values let both sets of rows through; numbers match as shown.
+    let picked = ViewSpec {
+        filters: vec![filter(
+            "n",
+            FilterOp::OneOf(vec!["3".into(), "4".into(), "5".into()]),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(ds.apply(&base, &picked).unwrap().rows, Some(3));
+
+    // Picks match numbers as `=` does: `= 10`, then `20.0` picked, keeps both.
+    let decimals = s.open(&s.write("x.csv", "x\n10.0\n20.0\n30.5\n"));
+    let decimals_base = decimals.materialize(&|_| {}).unwrap();
+    assert_eq!(decimals_base.columns[0].sql_type, "DOUBLE");
+    let both = ViewSpec {
+        filters: vec![filter(
+            "x",
+            FilterOp::OneOf(vec!["10".into(), "20.0".into()]),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(decimals.apply(&decimals_base, &both).unwrap().rows, Some(2));
+
+    // Two filters on one column both hold.
+    let range = ViewSpec {
+        filters: vec![
+            filter("n", FilterOp::GreaterThan("10".into())),
+            filter("n", FilterOp::LessThan("20".into())),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(ds.apply(&base, &range).unwrap().rows, Some(9));
+
+    // A facet reads the filtered rows in place, without a table.
+    let fizz = ViewSpec {
+        filters: vec![filter("label", FilterOp::OneOf(vec!["fizz".into()]))],
+        sort: vec![SortKey {
+            column: "n".into(),
+            descending: true,
+        }],
+        ..Default::default()
+    };
+    let facet = ds.facet(&base, &fizz);
+    assert_eq!(facet.rows, None);
+    match ds.distribution(&facet, &facet.columns[1], 10, 5).unwrap() {
+        Distribution::Categories { values, other } => {
+            assert_eq!(values, vec![(Some("fizz".into()), 34)]);
+            assert_eq!(other, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The column menu reads the same facet for its quick picks.
+    assert_eq!(
+        ds.top_values(&facet, &facet.columns[1], 3).unwrap(),
+        Distribution::Categories {
+            values: vec![(Some("fizz".into()), 34)],
+            other: 0,
+        }
+    );
+}
+
+#[test]
 fn summaries_and_distributions() {
     let s = Scratch::new();
     let (ds, frame) = numbers(&s);

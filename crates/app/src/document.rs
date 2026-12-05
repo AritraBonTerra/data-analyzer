@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use da_core::{
-    Cancelled, CellValue, Column, ColumnSummary, Conversion, Dataset, Decimal, Delimiter,
-    Distribution, Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed, ImportPlan,
-    NumberFormat, OpenOptions, ParquetDetails, Part, ReadAs, RowRole, SortKey, SqlOutcome,
+    Cancelled, CellValue, Column, ColumnKind, ColumnSummary, Conversion, Dataset, Decimal,
+    Delimiter, Distribution, Encoding, ExportFormat, FileKind, Filter, FilterOp, Frame, Guessed,
+    ImportPlan, OpenOptions, ParquetDetails, Part, ReadAs, RowRole, SortKey, SqlOutcome,
     ValueOptions, ViewSpec, Workbook, tidy_number,
 };
 use futures::StreamExt;
@@ -30,7 +30,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 
 use crate::chart::{self, ChartEvent, ChartPanel};
-use crate::filter::{FilterEditor, FilterEvent, MenuFor};
+use crate::filter::{self as filters, FilterChange, FilterEditor, FilterEvent, MenuFor};
 use crate::format::{formatted, group_digits, percent, plural, type_label};
 use crate::grid::{GridDelegate, GridEvent, PREVIEW_ROWS};
 use crate::history::HistoryStore;
@@ -580,7 +580,12 @@ pub struct Document {
     /// before profiles were kept. A Parquet file replaced on disk changes
     /// rows without moving it; reopening the file does.
     data_epoch: u64,
+    /// The selected column, as an index into the view's columns.
     selected_column: Option<usize>,
+    /// Columns pinned to the grid's left edge, by name, in the order
+    /// pinned. They stay pinned through sorts, filters and SQL results
+    /// that have them, and go when another part is opened.
+    pinned: Vec<String>,
     /// Where the open column menu is anchored, if one is open.
     header_menu: Option<Point<Pixels>>,
     /// A column menu to initialise on the next render (it needs the window).
@@ -619,10 +624,7 @@ impl Document {
                 return;
             }
             this.table.update(cx, |table, cx| {
-                let columns = table.delegate().column_count();
-                let widths = (1..=columns)
-                    .filter_map(|ix| table.col_width(ix).map(|w| f32::from(w) / before))
-                    .collect();
+                let widths = GridDelegate::drawn_widths(table, before);
                 table.delegate_mut().set_widths(widths);
                 table.refresh(cx);
             });
@@ -719,6 +721,7 @@ impl Document {
             profile_generation: 0,
             data_epoch: 0,
             selected_column: None,
+            pinned: Vec::new(),
             header_menu: None,
             pending_menu: None,
             pending_errors: Vec::new(),
@@ -781,6 +784,7 @@ impl Document {
             self.stamp = None;
         }
         self.selected_column = None;
+        self.pinned.clear();
         self.part = part;
         self.adjusting = false;
         self.notes_at = None;
@@ -1095,9 +1099,7 @@ impl Document {
         let zoom = theme::zoom(cx);
         self.table.update(cx, |table, cx| {
             // The table reports widths as drawn; the delegate keeps them at actual size.
-            let widths: Vec<f32> = (0..frame.columns.len())
-                .filter_map(|ix| table.col_width(ix + 1).map(|w| f32::from(w) / zoom))
-                .collect();
+            let widths = GridDelegate::drawn_widths(table, zoom);
             let delegate = table.delegate_mut();
             delegate.set_frame(dataset, frame, widths);
             delegate.set_sort(sort);
@@ -1393,11 +1395,46 @@ impl Document {
         }
     }
 
-    /// Adds `filter`, replacing any existing filter on the same column.
-    fn add_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.spec.filters.retain(|f| f.column != filter.column);
-        self.spec.filters.push(filter);
+    /// Changes the filters as [`FilterChange::apply_to`] says.
+    fn add_filter(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        change.apply_to(&mut self.spec.filters);
         self.apply(Busy::Filtering, cx);
+        // Ticks the picked values in the Stats panel right away.
+        self.refresh_stats(cx);
+    }
+
+    /// Pins the column to the grid's left edge, after any pinned already,
+    /// or unpins it.
+    fn pin_column(&mut self, column: &str, pinned: bool, cx: &mut Context<Self>) {
+        self.pinned.retain(|name| name != column);
+        if pinned {
+            self.pinned.push(column.to_string());
+        }
+        let (pinned, zoom) = (self.pinned.clone(), theme::zoom(cx));
+        self.table.update(cx, |table, cx| {
+            // The selected cell or column stays on its column, wherever that moves.
+            let selected = match table.selection() {
+                TableSelection::Cell(row, col) => Some((Some(row), col)),
+                TableSelection::Column(col) => Some((None, col)),
+                _ => None,
+            }
+            .and_then(|(row, col)| Some((row, table.delegate().data_col(col)?)));
+            // Widths resized by hand live in the table; keep them through the reorder.
+            let widths = GridDelegate::drawn_widths(table, zoom);
+            let delegate = table.delegate_mut();
+            delegate.set_widths(widths);
+            delegate.set_pinned(pinned);
+            table.refresh(cx);
+            if let Some((row, col)) = selected
+                && let Some(col) = table.delegate().table_col(col)
+            {
+                match row {
+                    Some(row) => table.set_selected_cell(row, col, cx),
+                    None => table.set_selected_col(col, cx),
+                }
+            }
+            cx.notify();
+        });
     }
 
     fn remove_filter(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1515,9 +1552,19 @@ impl Document {
             .spec
             .filters
             .iter()
-            .find(|f| f.column == column.name)
-            .cloned();
+            .filter(|f| f.column == column.name)
+            .cloned()
+            .collect();
+        let pinned = self.pinned.contains(&column.name);
         let sketch = self.sketch_for(col);
+        let facet = self
+            .dataset
+            .clone()
+            .filter(|d| d.is_loaded())
+            .and_then(|d| {
+                let (frame, _) = self.picks_facet(&d, &column.name)?;
+                Some((d, frame))
+            });
         // Columns of the file itself can be read another way; Parquet and
         // DuckDB columns are typed already.
         let read_as = self
@@ -1533,8 +1580,10 @@ impl Document {
         self.pending_menu = Some(MenuFor {
             col_ix: col,
             column,
-            filter: existing,
+            filters: existing,
+            pinned,
             sketch,
+            facet,
             read_as,
         });
         cx.notify();
@@ -1549,9 +1598,12 @@ impl Document {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.header_menu = None;
+        // Picking a value keeps the menu open for the next.
+        if !matches!(event, FilterEvent::Change(FilterChange::Pick { .. })) {
+            self.header_menu = None;
+        }
         match event {
-            FilterEvent::Apply(filter) => self.add_filter(filter.clone(), cx),
+            FilterEvent::Change(change) => self.add_filter(change.clone(), cx),
             FilterEvent::Clear(column) => {
                 self.spec.filters.retain(|f| &f.column != column);
                 self.apply(Busy::Filtering, cx);
@@ -1568,6 +1620,7 @@ impl Document {
             FilterEvent::ReadAs { column, read_as } => {
                 self.read_column_as(column.clone(), *read_as, cx)
             }
+            FilterEvent::Pin { column, pinned } => self.pin_column(column, *pinned, cx),
             FilterEvent::Dismiss => {}
         }
         cx.notify();
@@ -1580,13 +1633,33 @@ impl Document {
         cx: &mut Context<Self>,
     ) {
         match event {
-            StatsEvent::AddFilter(filter) => self.add_filter(filter.clone(), cx),
+            StatsEvent::Filter(change) => self.add_filter(change.clone(), cx),
             StatsEvent::Close => {
                 self.show_stats = false;
                 crate::refresh_menus(cx);
                 cx.notify();
             }
         }
+    }
+
+    /// While values of `column` are picked, the rows every other filter
+    /// and the search let through, and their key: what the Stats panel and
+    /// the column menu list values from, so values not picked yet can
+    /// still be picked. Making a facet is free; reading one is what costs.
+    fn picks_facet(&self, dataset: &Dataset, column: &str) -> Option<(Frame, ProfileKey)> {
+        if filters::picked(&self.spec.filters, column).is_empty() {
+            return None;
+        }
+        let source = match self.source {
+            Source::Query => self.query_frame.as_ref(),
+            Source::File => self.base.as_ref(),
+        }?;
+        let spec = ViewSpec {
+            filters: filters::without_picks(&self.spec.filters, column),
+            ..self.spec.clone()
+        };
+        let key = ProfileKey::new(source.id, self.data_epoch, &spec);
+        Some((dataset.facet(source, &spec), key))
     }
 
     /// Points the stats panel at the selected column of the current view.
@@ -1612,7 +1685,12 @@ impl Document {
             return;
         }
         let summary = self.summary_for(&column);
+        let picked = filters::picked(&self.spec.filters, &column.name);
+        let (frame, key) = self
+            .picks_facet(&dataset, &column.name)
+            .unwrap_or((frame, key));
         self.stats.update(cx, |stats, cx| {
+            stats.set_picked(picked, cx);
             if stats.column() == Some(&column) && stats.key() == Some(&key) {
                 stats.set_summary(summary, cx);
             } else {
@@ -1686,7 +1764,7 @@ impl Document {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChartEvent::AddFilter(filter) => self.add_filter(filter.clone(), cx),
+            ChartEvent::AddFilter(filter) => self.add_filter(FilterChange::Set(filter.clone()), cx),
             ChartEvent::ShowSql(sql) => {
                 self.show_sql = true;
                 self.sql.update(cx, |panel, cx| {
@@ -1982,6 +2060,8 @@ impl Document {
         let (Some(dataset), Some(frame)) = (self.dataset.clone(), delegate.frame().cloned()) else {
             return;
         };
+        // A row copies in the order shown, pinned columns first.
+        let order = delegate.display_columns().to_vec();
         let generation = next_copy();
         cx.spawn(async move |this, cx| {
             let values = cx
@@ -2004,9 +2084,9 @@ impl Document {
                     .nth(col)
                     .and_then(|v| v.text)
                     .unwrap_or_default(),
-                None => values
+                None => order
                     .iter()
-                    .map(|v| v.text.as_deref().unwrap_or(""))
+                    .map(|&c| values.get(c).and_then(|v| v.text.as_deref()).unwrap_or(""))
                     .collect::<Vec<_>>()
                     .join("\t"),
             };
@@ -3023,12 +3103,11 @@ impl Document {
             );
         }
         for (ix, filter) in self.spec.filters.iter().enumerate() {
-            let format = self
+            let column = self
                 .view
                 .as_ref()
-                .and_then(|f| f.columns.iter().find(|c| c.name == filter.column))
-                .and_then(|c| c.format);
-            let text = format!("{} {}", filter.column, describe_filter(&filter.op, format));
+                .and_then(|f| f.columns.iter().find(|c| c.name == filter.column));
+            let text = format!("{} {}", filter.column, describe_filter(&filter.op, column));
             chips.push(
                 chip(("chip-filter", ix).into(), "icons/funnel.svg", text, cx)
                     .child(
@@ -3150,9 +3229,12 @@ impl Document {
                 .child(self.busy.label())
         });
 
-        let selection = match self.table.read(cx).selection() {
-            TableSelection::Cell(row, col) if col > 0 => self
-                .column_name(col - 1)
+        let table = self.table.read(cx);
+        let selection = match table.selection() {
+            TableSelection::Cell(row, col) => table
+                .delegate()
+                .data_col(col)
+                .and_then(|col| self.column_name(col))
                 .map(|name| format!("Row {} · {name}", group_digits(row as u64 + 1))),
             TableSelection::Row(row) => Some(format!("Row {}", group_digits(row as u64 + 1))),
             _ => None,
@@ -3446,9 +3528,23 @@ impl Document {
         self.apply(Busy::Searching, cx);
     }
 
-    /// Adds a filter, as a column menu or a click on a chart bar does.
-    pub(crate) fn filter_by(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.add_filter(filter, cx);
+    /// Changes the filters, as a column menu, a Stats category or a click
+    /// on a chart bar does.
+    pub(crate) fn filter_by(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        self.add_filter(change, cx);
+    }
+
+    /// Pins the column called `name`, as its menu's "Pin column" does.
+    pub(crate) fn pin(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.pin_column(name, true, cx);
+    }
+
+    /// Scrolls the grid to its last column.
+    pub(crate) fn scroll_to_last_column(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let last = table.delegate().column_count();
+            table.scroll_to_col(last, cx);
+        });
     }
 
     /// The column menu, for steps that use it as a user would.
@@ -3516,17 +3612,20 @@ fn strip_text(summary: Option<&str>, adjusted: bool, conversions: &[Conversion])
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
-/// Like [`FilterOp::describe`], with numbers shown as their column shows
-/// them (`format`), or with long decimals trimmed.
-fn describe_filter(op: &FilterOp, format: Option<NumberFormat>) -> String {
-    let show = |v: &str| formatted(format, v).unwrap_or_else(|| tidy_number(v));
+/// Like [`FilterOp::describe`], with a number column's values shown as
+/// it shows them (`format`), or with long decimals trimmed. Other
+/// columns' values show as they are.
+fn describe_filter(op: &FilterOp, column: Option<&Column>) -> String {
+    let format = column.and_then(|c| c.format);
+    let numeric = column.is_some_and(|c| c.kind == ColumnKind::Number);
+    let show = |v: &str| match formatted(format, v) {
+        Some(shown) => shown,
+        None if numeric => tidy_number(v),
+        None => v.to_string(),
+    };
     match op {
-        FilterOp::Equals(v) => format!("= {}", show(v)),
-        FilterOp::NotEquals(v) => format!("≠ {}", show(v)),
-        FilterOp::GreaterThan(v) => format!("> {}", show(v)),
-        FilterOp::LessThan(v) => format!("< {}", show(v)),
         FilterOp::Between(a, b) => format!("{} – {}", show(a), show(b)),
-        other => other.describe(),
+        other => other.describe_with(show),
     }
 }
 
@@ -3689,7 +3788,7 @@ impl Render for Document {
 #[cfg(test)]
 mod tests {
     use da_core::{
-        Conversion, Decimal, Delimiter, Encoding, Filter, FilterOp, Guessed, ImportPlan,
+        Column, Conversion, Decimal, Delimiter, Encoding, Filter, FilterOp, Guessed, ImportPlan,
         NumberFormat, ReadAs, Rows, SortKey, SqlOutcome, ViewSpec,
     };
 
@@ -3990,21 +4089,35 @@ mod tests {
 
     #[test]
     fn chips_show_numbers_as_their_column_does() {
-        let percent = Some(NumberFormat::Percent { decimals: 1 });
+        let number = |format| Column {
+            format,
+            ..Column::new("n", "DOUBLE")
+        };
+        let percent = number(Some(NumberFormat::Percent { decimals: 1 }));
         let between = FilterOp::Between("0.1".into(), "0.25".into());
-        assert_eq!(describe_filter(&between, percent), "10.0% – 25.0%");
+        assert_eq!(describe_filter(&between, Some(&percent)), "10.0% – 25.0%");
         assert_eq!(describe_filter(&between, None), "0.1 – 0.25");
-        let dollars = Some(NumberFormat::Currency {
+        let dollars = number(Some(NumberFormat::Currency {
             symbol: '$',
             decimals: 0,
-        });
+        }));
         assert_eq!(
-            describe_filter(&FilterOp::GreaterThan("1000".into()), dollars),
+            describe_filter(&FilterOp::GreaterThan("1000".into()), Some(&dollars)),
             "> $1,000"
         );
         assert_eq!(
-            describe_filter(&FilterOp::Contains("abc".into()), dollars),
+            describe_filter(&FilterOp::Contains("abc".into()), Some(&dollars)),
             "contains “abc”"
+        );
+        // Long decimals are trimmed on number columns only; text picks stay as written.
+        let picks = FilterOp::OneOf(vec!["1.123456789".into(), "007.50".into()]);
+        assert_eq!(
+            describe_filter(&picks, Some(&number(None))),
+            "is 1.1235, 7.5"
+        );
+        assert_eq!(
+            describe_filter(&picks, Some(&Column::new("s", "VARCHAR"))),
+            "is 1.123456789, 007.50"
         );
     }
 }

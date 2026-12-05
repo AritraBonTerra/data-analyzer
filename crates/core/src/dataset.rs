@@ -171,6 +171,11 @@ pub struct ProfileTicket(pub(crate) u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DistributionTicket(pub(crate) u64);
 
+/// Orders the column menu's quick-pick reads; see
+/// [`Dataset::top_values_ticket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopValuesTicket(pub(crate) u64);
+
 /// Orders exports; see [`Dataset::export_ticket`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportTicket(u64);
@@ -281,6 +286,9 @@ pub struct Dataset {
     pub(crate) summary_interrupt: Slot,
     pub(crate) sketch_interrupt: Slot,
     pub(crate) distribution_interrupt: Slot,
+    /// The running [`Dataset::top_values`]: apart from the stats panel's,
+    /// so the column menu never interrupts it.
+    pub(crate) top_values_interrupt: Slot,
     export_interrupt: Slot,
     /// The most recently issued [`QueryTicket`]; older tickets are stale.
     latest_query: AtomicU64,
@@ -288,6 +296,8 @@ pub struct Dataset {
     pub(crate) latest_profile: AtomicU64,
     /// The most recently issued [`DistributionTicket`]; older tickets are stale.
     pub(crate) latest_distribution: AtomicU64,
+    /// The most recently issued [`TopValuesTicket`]; older tickets are stale.
+    pub(crate) latest_top_values: AtomicU64,
     /// The most recently issued [`ExportTicket`]; older tickets are stale.
     latest_export: AtomicU64,
     notice: Mutex<Option<String>>,
@@ -380,10 +390,12 @@ impl Dataset {
             summary_interrupt: Mutex::new(None),
             sketch_interrupt: Mutex::new(None),
             distribution_interrupt: Mutex::new(None),
+            top_values_interrupt: Mutex::new(None),
             export_interrupt: Mutex::new(None),
             latest_query: AtomicU64::new(0),
             latest_profile: AtomicU64::new(0),
             latest_distribution: AtomicU64::new(0),
+            latest_top_values: AtomicU64::new(0),
             latest_export: AtomicU64::new(0),
             notice: Mutex::new(None),
             unused: Unused::default(),
@@ -1260,6 +1272,29 @@ impl Dataset {
         })
     }
 
+    /// The rows of `base` that pass `spec`'s filters and search, read in
+    /// place: a subquery rather than a table, so nothing runs until it's
+    /// read, and its row count is unknown. For a one-off read like a
+    /// column's distribution; sorting is left out.
+    pub fn facet(&self, base: &Frame, spec: &ViewSpec) -> Frame {
+        let spec = ViewSpec {
+            sort: Vec::new(),
+            ..spec.clone()
+        };
+        Frame {
+            id: self.next_id(),
+            relation: format!(
+                "(SELECT * FROM {}{})",
+                base.relation,
+                spec.clauses(&base.columns)
+            ),
+            columns: base.columns.clone(),
+            rows: None,
+            // Keeps `base`'s table, which the subquery reads, alive.
+            _table: base._table.clone(),
+        }
+    }
+
     /// Runs SQL where the file is the view `data`. Queries that return rows
     /// become a frame you can page, sort and profile like the file itself,
     /// as does one EXPLAIN's plan. Anything else runs as written. SQL can
@@ -1385,10 +1420,19 @@ impl Dataset {
         DistributionTicket(self.latest_distribution.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
-    /// Stops a running [`Dataset::distribution_with`] and voids tickets
-    /// whose workers haven't started yet; they return [`Cancelled`].
+    /// Stops a running [`Dataset::distribution_with`] or
+    /// [`Dataset::top_values`] and voids tickets whose workers haven't
+    /// started yet; they return [`Cancelled`].
     pub fn cancel_distribution(&self) {
         cancel(&self.latest_distribution, &[&self.distribution_interrupt]);
+        cancel(&self.latest_top_values, &[&self.top_values_interrupt]);
+    }
+
+    /// Claims the next quick-pick slot: take it on the UI thread when the
+    /// column menu opens, then pass it to [`Dataset::top_values_with`] on
+    /// a worker.
+    pub fn top_values_ticket(&self) -> TopValuesTicket {
+        TopValuesTicket(self.latest_top_values.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     /// Writes every row of `frame` to `path`, calling `progress` with

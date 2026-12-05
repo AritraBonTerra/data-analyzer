@@ -50,16 +50,32 @@ pub enum FilterOp {
 impl FilterOp {
     /// Short label for filter chips, e.g. `> 10` or `contains "abc"`.
     pub fn describe(&self) -> String {
+        self.describe_with(str::to_string)
+    }
+
+    /// Like [`FilterOp::describe`], with each compared value shown by
+    /// `show` (text searched for is shown as typed). "Is one of" lists up
+    /// to three values, then how many more: `is a, b, c +2`.
+    pub fn describe_with(&self, show: impl Fn(&str) -> String) -> String {
         match self {
             Self::Contains(v) => format!("contains “{v}”"),
             Self::NotContains(v) => format!("doesn't contain “{v}”"),
-            Self::Equals(v) => format!("= {v}"),
-            Self::NotEquals(v) => format!("≠ {v}"),
-            Self::GreaterThan(v) => format!("> {v}"),
-            Self::LessThan(v) => format!("< {v}"),
-            Self::Between(a, b) => format!("between {a} and {b}"),
-            Self::OneOf(values) if values.len() == 1 => format!("= {}", values[0]),
-            Self::OneOf(values) => format!("is one of {} values", values.len()),
+            Self::Equals(v) => format!("= {}", show(v)),
+            Self::NotEquals(v) => format!("≠ {}", show(v)),
+            Self::GreaterThan(v) => format!("> {}", show(v)),
+            Self::LessThan(v) => format!("< {}", show(v)),
+            Self::Between(a, b) => format!("between {} and {}", show(a), show(b)),
+            Self::OneOf(values) if values.len() == 1 => format!("= {}", show(&values[0])),
+            Self::OneOf(values) => {
+                let listed: Vec<String> = values.iter().take(3).map(|v| show(v)).collect();
+                let more = values.len().saturating_sub(3);
+                let more = if more > 0 {
+                    format!(" +{more}")
+                } else {
+                    String::new()
+                };
+                format!("is {}{more}", listed.join(", "))
+            }
             Self::IsNull => "is empty".into(),
             Self::IsNotNull => "is not empty".into(),
         }
@@ -127,12 +143,14 @@ fn condition(column: &Column, op: &FilterOp) -> String {
         quote_ident(&column.name)
     };
     let text = format!("lower(CAST({col} AS VARCHAR))");
-    // Text columns compare as text; others cast the typed-in value to the column type.
+    // Text columns compare as text; others cast the value to the column
+    // type. Values keep their spaces, which an ENUM or BLOB value can
+    // hold; the column menu trims what's typed into it instead.
     let typed = |v: &str| {
         if variant || column.kind == ColumnKind::Text {
             quote_str(v)
         } else {
-            format!("TRY_CAST({} AS {})", quote_str(v.trim()), column.sql_type)
+            format!("TRY_CAST({} AS {})", quote_str(v), column.sql_type)
         }
     };
     match op {
@@ -149,11 +167,12 @@ fn condition(column: &Column, op: &FilterOp) -> String {
         FilterOp::LessThan(v) => format!("{col} < {}", typed(v)),
         FilterOp::Between(a, b) => format!("{col} BETWEEN {} AND {}", typed(a), typed(b)),
         FilterOp::OneOf(values) if values.is_empty() => "false".into(),
+        // Matches as `=` does, so `10` and a picked `10.0` are one number.
         FilterOp::OneOf(values) => format!(
-            "CAST({col} AS VARCHAR) IN ({})",
+            "{col} IN ({})",
             values
                 .iter()
-                .map(|v| quote_str(v))
+                .map(|v| typed(v))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -191,5 +210,67 @@ mod tests {
             r#" WHERE "n" > TRY_CAST('10' AS BIGINT) ORDER BY "n" DESC NULLS LAST"#
         );
         assert_eq!(ViewSpec::default().clauses(&columns), "");
+    }
+
+    #[test]
+    fn one_of_matches_values_as_equals_does() {
+        let columns = vec![Column::new("n", "DOUBLE"), Column::new("s", "VARCHAR")];
+        let spec = |column: &str, values: &[&str]| ViewSpec {
+            filters: vec![Filter {
+                column: column.into(),
+                op: FilterOp::OneOf(values.iter().map(|v| v.to_string()).collect()),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            spec("s", &["a", "it's"]).clauses(&columns),
+            r#" WHERE "s" IN ('a', 'it''s')"#
+        );
+        assert_eq!(
+            spec("n", &["10", "20.0"]).clauses(&columns),
+            r#" WHERE "n" IN (TRY_CAST('10' AS DOUBLE), TRY_CAST('20.0' AS DOUBLE))"#
+        );
+        // Nothing picked lets nothing through.
+        assert_eq!(spec("s", &[]).clauses(&columns), " WHERE false");
+    }
+
+    /// A picked value's spaces are part of it: `' a'` is its own ENUM member.
+    #[test]
+    fn picked_values_keep_their_spaces() {
+        let columns = vec![Column::new("e", "ENUM('a', ' a')")];
+        let spec = ViewSpec {
+            filters: vec![Filter {
+                column: "e".into(),
+                op: FilterOp::OneOf(vec![" a".into()]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            spec.clauses(&columns),
+            r#" WHERE "e" IN (TRY_CAST(' a' AS ENUM('a', ' a')))"#
+        );
+    }
+
+    #[test]
+    fn describes_filters() {
+        let one_of =
+            |values: &[&str]| FilterOp::OneOf(values.iter().map(|v| v.to_string()).collect());
+        assert_eq!(one_of(&["a"]).describe(), "= a");
+        assert_eq!(one_of(&["a", "b"]).describe(), "is a, b");
+        assert_eq!(one_of(&["a", "b", "c"]).describe(), "is a, b, c");
+        assert_eq!(
+            one_of(&["a", "b", "c", "d", "e"]).describe(),
+            "is a, b, c +2"
+        );
+        assert_eq!(FilterOp::GreaterThan("10".into()).describe(), "> 10");
+        assert_eq!(
+            FilterOp::Between("1".into(), "2".into()).describe_with(|v| format!("{v}%")),
+            "between 1% and 2%"
+        );
+        // Searched-for text is shown as typed.
+        assert_eq!(
+            FilterOp::Contains("1".into()).describe_with(|v| format!("{v}%")),
+            "contains “1”"
+        );
     }
 }

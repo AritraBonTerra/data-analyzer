@@ -13,7 +13,8 @@ A free, native app for macOS and Linux for opening and exploring data files: CSV
 ## Features
 - **Instant preview, background load.** The first rows of a CSV/JSON file show up right away while the full file loads into DuckDB, with progress and a cancel button.
 - **Virtualized grid** that scrolls through tens of millions of rows. Column headers show type, null % and a mini distribution.
-- **Sort, filter, search.** Click headers to sort (shift-click for a secondary sort). Use column menus for filters and ⌘F to search every column.
+- **Sort, filter, search.** Click headers to sort (shift-click for a secondary sort). Use column menus for filters and ⌘F to search every column. Filters stack, so `> 10` and `< 20` on one column both hold; tick several top values to see any of them.
+- **Pin columns** from the column menu to keep them at the left edge while you scroll sideways.
 - **Stats panel** (⌘I): summary stats, a histogram or top values, and click-to-filter.
 - **SQL** (⌘E): the file is the table `data`, and results open in the same grid with their row count and run time. DESCRIBE, SHOW, SUMMARIZE and EXPLAIN show their output as rows, and History brings back past queries. Changes to `data` or `_data` touch only the app's working copy, not your file, and `COPY … TO` writes where you tell it. If `data` can't be read any more, the drawer offers to reopen the file, which starts a fresh SQL session.
 - **Chart panel** (⇧⌘C): bar, line, scatter or histogram of what the grid shows, picked from dropdowns, with click-to-filter.
