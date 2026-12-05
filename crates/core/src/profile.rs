@@ -4,7 +4,8 @@ use anyhow::Result;
 use duckdb::Connection;
 
 use crate::dataset::{
-    Column, ColumnKind, Dataset, DistributionTicket, Frame, Latest, ProfileTicket, is_list,
+    Column, ColumnKind, Dataset, DistributionTicket, Frame, Latest, ProfileTicket, TopValuesTicket,
+    is_list,
 };
 use crate::nested::plain_time;
 use crate::sql::quote_ident;
@@ -151,8 +152,25 @@ impl Dataset {
     /// [`Dataset::distribution`], with a slot of its own so it never
     /// interrupts the stats panel's.
     pub fn top_values(&self, frame: &Frame, column: &Column, top: usize) -> Result<Distribution> {
+        self.top_values_with(self.top_values_ticket(), frame, column, top)
+    }
+
+    /// Like [`Dataset::top_values`], for a request made with `ticket`;
+    /// see [`Dataset::summarize_with`].
+    pub fn top_values_with(
+        &self,
+        ticket: TopValuesTicket,
+        frame: &Frame,
+        column: &Column,
+        top: usize,
+    ) -> Result<Distribution> {
         let conn = self.connection()?;
-        let latest = Latest::start(&self.top_values_interrupt, &conn);
+        let latest = Latest::start_with(
+            &self.top_values_interrupt,
+            &conn,
+            &self.latest_top_values,
+            ticket.0,
+        )?;
         let distribution = distribution(&conn, &latest, &frame.relation, column, 24, top);
         latest.finish(distribution)
     }
@@ -484,6 +502,30 @@ mod tests {
             ds.cancel_distribution();
             cancelled(ds.distribution_with(ticket, small, &small.columns[0], 10, 5));
             assert!(ds.distribution_interrupt.lock().unwrap().is_none());
+        });
+    }
+
+    /// The same for the column menu's quick picks: a menu opened earlier
+    /// whose worker starts late never interrupts the newer menu's read.
+    #[test]
+    fn stale_top_values_ticket_never_runs() {
+        with_frames("top-values-ticket-test", |ds, small, slow| {
+            let old = ds.top_values_ticket();
+            let new = ds.top_values_ticket();
+            std::thread::scope(|scope| {
+                let current = scope.spawn(|| ds.top_values_with(new, slow, &slow.columns[2], 3));
+                started(&ds.top_values_interrupt);
+                cancelled(ds.top_values_with(old, small, &small.columns[0], 3));
+                assert!(matches!(
+                    current.join().unwrap().unwrap(),
+                    Distribution::Categories { .. }
+                ));
+            });
+
+            let ticket = ds.top_values_ticket();
+            ds.cancel_distribution();
+            cancelled(ds.top_values_with(ticket, small, &small.columns[0], 3));
+            assert!(ds.top_values_interrupt.lock().unwrap().is_none());
         });
     }
 

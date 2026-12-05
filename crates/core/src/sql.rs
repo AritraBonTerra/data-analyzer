@@ -143,12 +143,14 @@ fn condition(column: &Column, op: &FilterOp) -> String {
         quote_ident(&column.name)
     };
     let text = format!("lower(CAST({col} AS VARCHAR))");
-    // Text columns compare as text; others cast the typed-in value to the column type.
+    // Text columns compare as text; others cast the value to the column
+    // type. Values keep their spaces, which an ENUM or BLOB value can
+    // hold; the column menu trims what's typed into it instead.
     let typed = |v: &str| {
         if variant || column.kind == ColumnKind::Text {
             quote_str(v)
         } else {
-            format!("TRY_CAST({} AS {})", quote_str(v.trim()), column.sql_type)
+            format!("TRY_CAST({} AS {})", quote_str(v), column.sql_type)
         }
     };
     match op {
@@ -230,6 +232,23 @@ mod tests {
         );
         // Nothing picked lets nothing through.
         assert_eq!(spec("s", &[]).clauses(&columns), " WHERE false");
+    }
+
+    /// A picked value's spaces are part of it: `' a'` is its own ENUM member.
+    #[test]
+    fn picked_values_keep_their_spaces() {
+        let columns = vec![Column::new("e", "ENUM('a', ' a')")];
+        let spec = ViewSpec {
+            filters: vec![Filter {
+                column: "e".into(),
+                op: FilterOp::OneOf(vec![" a".into()]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            spec.clauses(&columns),
+            r#" WHERE "e" IN (TRY_CAST(' a' AS ENUM('a', ' a')))"#
+        );
     }
 
     #[test]
